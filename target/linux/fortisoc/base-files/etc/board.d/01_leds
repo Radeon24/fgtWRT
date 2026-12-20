@@ -5,6 +5,62 @@
 board_config_update
 
 case "$(board_name)" in
+fortinet,fg40f|\
+fortinet,fgt40f-3g4g|\
+fortinet,fwf40f|\
+fortinet,fwf40f-3g4g)
+	# STATUS is driven by diag.sh through the led-* aliases of the device
+	# tree. HA is listed for the LED configuration, off and without a
+	# trigger.
+	ucidef_set_led_default "ha_green" "HA green" "green:ha" "0"
+	ucidef_set_led_default "ha_orange" "HA orange" "orange:ha" "0"
+	# Port LEDs: LED pins of the PHYs, offloaded to them by the network
+	# driver (fortinet-np6xlite: netdev trigger in hardware control, set
+	# up at probe as the stock firmware). wan: green speed LED at
+	# 1000 Mbit/s (PHY), orange at 100 Mbit/s (GPIO line 6, in software:
+	# the wan PHY has no free LED pin), green link LED blinking on
+	# activity (PHY). lan1-3 and a: green speed LED at 1000, orange at
+	# 100, green link LED blinking on activity, all three on the PHY.
+	ucidef_set_led_netdev "wan_1000" "WAN 1000" "green:speed-wan" "wan" "link_1000"
+	ucidef_set_led_netdev "wan_100" "WAN 100" "orange:speed-wan" "wan" "link_100"
+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "wan" "link tx rx"
+	for port in lan1 lan2 lan3 a; do
+		ucidef_set_led_netdev "${port}_1000" "${port} 1000" \
+			"green:speed-$port" "$port" "link_1000"
+		ucidef_set_led_netdev "${port}_100" "${port} 100" \
+			"orange:speed-$port" "$port" "link_100"
+		ucidef_set_led_netdev "$port" "$port" "green:$port" "$port" "link tx rx"
+	done
+	case "$(board_name)" in
+	fortinet,fgt40f-3g4g|fortinet,fwf40f-3g4g)
+		# 3G/4G: GPIO line 17 (device tree), lit while the modem
+		# interface is up, i.e. once the data session is established
+		# (netifd brings wwan0 up then), blinking on traffic.
+		ucidef_set_led_netdev "lte" "3G/4G" "green:lte" "wwan0" "link tx rx"
+		;;
+	esac
+	case "$(board_name)" in
+	fortinet,fwf40f|fortinet,fwf40f-3g4g)
+		# WiFi: LED of the radio card (ath10k, driven through the
+		# firmware of the card), lit while the radio is up, blinking
+		# with the throughput (phy0tpt, also its default trigger).
+		ucidef_set_led_wlan "wlan" "WiFi" "ath10k-phy0" "phy0tpt"
+		;;
+	esac
+	;;
+fortinet,fg80f)
+	# STATUS is driven by diag.sh through the led-* aliases of the device
+	# tree (low GPIO bank lines 2-3, active high; lines 0-1 on the 40F):
+	# green once running, as the stock firmware; orange in failsafe and
+	# during an upgrade. HA (lines 0-1) is listed for the LED
+	# configuration, off and without a trigger (the stock firmware lights
+	# it only in an HA cluster). Port LEDs: LED pins of the PHYs, set at probe by the
+	# network driver (fortinet-np6xlite) to the words of the stock
+	# firmware and left in hardware control (netdev trigger, <port>:led0..2);
+	# not listed here until the pin of each front LED is established.
+	ucidef_set_led_default "ha_green" "HA green" "green:ha" "0"
+	ucidef_set_led_default "ha_orange" "HA orange" "orange:ha" "0"
+	;;
 fortinet,fg60c)
 	# The second bicolour LED of the front panel (ALARM or HA, not
 	# established): listed for the LED configuration, off and

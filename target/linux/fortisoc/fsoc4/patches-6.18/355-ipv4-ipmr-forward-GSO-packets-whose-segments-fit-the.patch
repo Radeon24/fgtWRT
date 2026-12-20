@@ -1,0 +1,34 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] ipv4: ipmr: forward GSO packets whose segments fit the MTU
+
+With fraglist GRO on the input port (rx-gro-list, on by default on the
+FortiSoC4 ports), routed multicast UDP arrives as GSO packets larger
+than the MTU of the output interface. ipmr_prepare_xmit() compares the
+whole packet with the MTU and drops a DF packet (IpFragFails), so almost
+nothing is forwarded in software. Accept a GSO packet whose segments
+fit, as ip_forward() does (ip_exceeds_mtu()); the output path segments
+it.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/ipv4/ipmr.c
++++ b/net/ipv4/ipmr.c
+@@ -45,6 +45,7 @@
+ #include <net/flow.h>
+ #include <net/net_namespace.h>
+ #include <net/ip.h>
++#include <net/gso.h>
+ #include <net/protocol.h>
+ #include <linux/skbuff.h>
+ #include <net/route.h>
+@@ -1923,7 +1924,9 @@
+ 			return -1;
+ 	}
+ 
+-	if (skb->len+encap > dst4_mtu(&rt->dst) && (ntohs(iph->frag_off) & IP_DF)) {
++	if (skb->len+encap > dst4_mtu(&rt->dst) && (ntohs(iph->frag_off) & IP_DF) &&
++	    !(skb_is_gso(skb) &&
++	      skb_gso_validate_network_len(skb, dst4_mtu(&rt->dst) - encap))) {
+ 		/* Do not fragment multicasts. Alas, IPv4 does not
+ 		 * allow to send ICMP, so that packets will disappear
+ 		 * to blackhole.

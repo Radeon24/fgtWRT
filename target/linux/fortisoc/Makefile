@@ -7,14 +7,15 @@ BOARD:=fortisoc
 BOARDNAME:=Fortinet FortiSOC
 FEATURES:=dt ramdisk
 # fsoc1 is laid out but not enabled yet.
-SUBTARGETS:=fsoc2 fsoc3
+SUBTARGETS:=fsoc2 fsoc3 fsoc4
 
 KERNEL_PATCHVER:=6.18
 
 define Target/Description
 	Build images for Fortinet FortiGate appliances built around
 	the Fortinet FortiSOC (FortiSOC1: Faraday FA626TE, FortiSOC2:
-	Faraday FA726TE, FortiSOC3: ARM Cortex-A9). The images boot from
+	Faraday FA726TE, FortiSOC3: ARM Cortex-A9, FortiSOC4: ARM
+	Cortex-A53). The images boot from
 	RAM through the stock boot loader; sysupgrade can then install
 	one into a firmware slot of the internal storage, behind the
 	write guards of the running kernel.
@@ -24,6 +25,10 @@ KERNELNAME:=zImage
 
 # Router packages (firewall, dnsmasq, odhcpd, PPPoE), as on other targets.
 DEVICE_TYPE:=router
+
+# /init of the initramfs: INITRAMFS only without a rootfs_data. Set
+# before target.mk, which reads it through kernel-defaults.mk.
+INITRAMFS_INIT_FILE = $(PLATFORM_DIR)/other-files/init
 
 include $(INCLUDE_DIR)/target.mk
 

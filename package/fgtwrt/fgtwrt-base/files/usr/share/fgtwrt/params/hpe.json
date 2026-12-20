@@ -1,0 +1,163 @@
+{
+	"section": "hpe",
+	"title": "Host protection (NP6XLite)",
+	"module": "fortinet_np6xlite",
+	"kmod": "fortinet-np6xlite",
+	"params": [
+		{
+			"name": "hpe_tcpsyn_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the TCP SYN packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 1
+		},
+		{
+			"name": "hpe_tcpsyn_ack_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the TCP SYN-ACK packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 2
+		},
+		{
+			"name": "hpe_tcpfin_rst_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the TCP FIN or RST packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 3
+		},
+		{
+			"name": "hpe_tcp_others_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the other TCP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 4
+		},
+		{
+			"name": "hpe_udp_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the UDP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 5
+		},
+		{
+			"name": "hpe_icmp_rate",
+			"type": "uint",
+			"default": 200000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the ICMP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 6
+		},
+		{
+			"name": "hpe_sctp_rate",
+			"type": "uint",
+			"default": 200000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the SCTP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 7
+		},
+		{
+			"name": "hpe_esp_rate",
+			"type": "uint",
+			"default": 200000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the ESP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 8
+		},
+		{
+			"name": "hpe_ip_frag_rate",
+			"type": "uint",
+			"default": 200000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the IP fragment packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 9
+		},
+		{
+			"name": "hpe_ip_others_rate",
+			"type": "uint",
+			"default": 200000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the other IP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 10
+		},
+		{
+			"name": "hpe_arp_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the ARP packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 11
+		},
+		{
+			"name": "hpe_l2_others_rate",
+			"type": "uint",
+			"default": 600000,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 1000,
+			"max": 1000000000,
+			"desc": "Threshold of the other layer 2 packets sent to the host, packets/s, applied while the shaper is on (by default the total over the host queues, one per CPU: see hpe_per_ring of the network processor)",
+			"devlink": "policer",
+			"id": 12
+		},
+		{
+			"name": "hpe_shaper",
+			"type": "bool",
+			"default": 0,
+			"apply": "devlink",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Host protection engine on: the packets sent to the host above the threshold of their type are dropped by the network processor (off: nothing dropped)",
+			"devlink": "param"
+		}
+	]
+}

@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# np6xlite-snap.map: what debugfs np6xlite/snap reads. Data file, replaced without a rebuild.
+# r <bloc/reg> <offset>         register of the NP window (names of reg_bank/0)
+# t <bloc/table> <ctrl> <rows>  QWA table, entries read by index, non-zero entries printed
+# Names follow the register naming of the stock diagnostics; counters and the
+# tce block are left out (reads that may clear them).
+r etp/core_tagx 0x01508
+r etp/core_tagy 0x01510
+r etp/crcctrl 0x01548
+r etp/debug0 0x01550
+r etp/debug1 0x01558
+r etp/dsa_pt_ctrl 0x01560
+r etp/dsa_tag_vld 0x01568
+r etp/forti_tag 0x01518
+r etp/pkt_size1 0x01520
+r etp/pkt_size2 0x01528
+r etp/pkt_size3 0x01530
+r etp/pkt_size4 0x01538
+r etp/tag_ctrl/qwa/ct 0x01480
+r etp/tag_ctrl/qwa/da 0x014a0
+r etp/tce_ctrl 0x01540
+r etp/vlantag 0x01500
+r iswa/ivs_mac_bc_mis 0x04720
+r iswa/ivs_mac_ctrl 0x04618
+r iswa/ivs_mac_eng_de 0x047a0
+r iswa/ivs_mac_fwd_di 0x04700
+r iswa/ivs_mac_hw_age 0x04768
+r iswa/ivs_mac_hw_lrn 0x04758
+r iswa/ivs_mac_hw_rfh 0x04760
+r iswa/ivs_mac_igr_di 0x047e8
+r iswa/ivs_mac_mc_mis 0x04718
+r iswa/ivs_mac_mc_tx_ 0x04778
+r iswa/ivs_mac_pht_sz 0x04698
+r iswa/ivs_mac_srch 0x046b0
+r iswa/ivs_mac_srch_h 0x046b8
+r iswa/ivs_mac_tbl_de 0x04808
+r iswa/ivs_mac_timer 0x046a8
+r iswa/ivs_mac_tout 0x046a0
+r iswa/ivs_mac_uc_mis 0x04710
+r iswa/mac_filter 0x04488
+r iswa/tgtacten 0x04490
+r iswp/slif_tce_act/q 0x05920
+r iswp/tlif_tce_act/q 0x059a0
+# skipped (read may clear): itp/dsa_cnt 0x01468
+r itp/dsa_debug 0x01460
+r itp/dsa_hdr_act0 0x01440
+r itp/dsa_hdr_act1 0x01448
+r itp/dsa_hdr_act2 0x01450
+r itp/dsa_hdr_act3 0x01458
+r itp/dsa_pt_ctrl 0x01438
+r itp/forti_id 0x01418
+r itp/padlen 0x01428
+r itp/phtsize 0x01430
+r itp/pmdef 0x01420
+r itp/vlanid 0x01410
+r itp/xid 0x01400
+r itp/yid 0x01408
+# skipped (read may clear): tce/base 0x0e3a8
+# skipped (read may clear): tce/cnt/bch 0x0e010
+# skipped (read may clear): tce/cnt/bcl 0x0e008
+# skipped (read may clear): tce/cnt/ctrl 0x0e000
+# skipped (read may clear): tce/cnt/pch 0x0e020
+# skipped (read may clear): tce/cnt/pcl 0x0e018
+# skipped (read may clear): tce/ctrl 0x0e398
+# skipped (read may clear): tce/map/ent[0]/qwa/ 0x0e0a0
+# skipped (read may clear): tce/msg 0x0e3a0
+# skipped (read may clear): tce/pht 0x0e390
+# skipped (read may clear): tce/rpt/qwa/ctrl 0x0e300
+# skipped (read may clear): tce/rpt/qwa/datah 0x0e310
+# skipped (read may clear): tce/rpt/qwa/datal 0x0e308
+# skipped (read may clear): tce/rpt/qwa/datax 0x0e318
+# skipped (read may clear): tce/rpt/qwa/datay 0x0e320
+# skipped (read may clear): tce/rpt/rpt_ctrl 0x0e340
+# skipped (read may clear): tce/rpt/rpt_entry 0x0e348
+# skipped (read may clear): tce/rpt/rpt_intvl 0x0e350
+# skipped (read may clear): tce/tce_debug0 0x0e380
+# skipped (read may clear): tce/tce_debug1 0x0e388
+# skipped (read may clear): tce/thd 0x0e3b0
+t cwi/tceid 0x0a100 1536
+t etp/tag_ctrl 0x01480 256
+t iswa/mac 0x04400 256
+t iswa/srctgtact 0x04000 256
+t iswp/ent 0x05500 1024
+t iswp/ivs_mb 0x05480 1024
+t iswp/slif_tce_act 0x05900 256
+t iswp/tlif_tce_act 0x05980 256
+t otrunk/portcfg 0x06500 256
+# skipped (tce block, read may clear): t tce/rpt 0x0e300 32

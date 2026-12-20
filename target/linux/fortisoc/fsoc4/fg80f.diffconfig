@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiGate 80F: difference to the FWF-40F-3G4G sets (same FortiSoC4 and NP6XLite, same kernel configuration: same
+# platform = same functions). Applied on top of fwf40f-prod.diffconfig (production) or fwf40f-test.diffconfig, it
+# changes only the device:
+# - device profile fg-80f instead of fwf-40f-3g4g: its own DTS (second group of four cores, 4 GiB, ten front ports, TPM on SPI,
+#   SFP cages) and its own packages (mux of the SFP cages); drops the radio and LTE
+#   modem packages of the FWF profile, absent from this board;
+# - no LTE modem: luci-proto-qmi and qmi-utils not chosen (libqmi options of the FWF sets become inert);
+# Reproduce with:
+#   cat target/linux/fortisoc/fsoc4/fwf40f-prod.diffconfig target/linux/fortisoc/fsoc4/fg80f.diffconfig > .config
+#   make defconfig
+# CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fwf-40f-3g4g is not set
+CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fg-80f=y
+# CONFIG_PACKAGE_luci-proto-qmi is not set
+# CONFIG_PACKAGE_qmi-utils is not set

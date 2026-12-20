@@ -1,0 +1,110 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: read the counters of a flow in hardware at an interval
+
+Once a tenth of its timeout has passed, the counters of a flow in hardware
+are read at each pass of the garbage collector, once a second, until the
+flow expires. Most of these reads only tell that an idle flow is still
+idle; with hundreds of thousands of flows held, they cost a CPU.
+
+A module parameter, nf_flow_stats_interval (seconds, 1 to 3600, default
+5), spaces the reads of a flow: one every interval, the time of the last
+one kept in the flow (stats_last, in a hole of struct flow_offload, its
+allocation size unchanged). In the last interval before the timeout of a
+flow, it is read at each pass as before, so that the activity seen by the
+hardware still moves the timeout before the flow expires. An interval of
+1 reads at each pass, as upstream. The counters of the conntrack follow
+the reads: up to an interval late while the flow lives, the total
+unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -185,6 +185,7 @@
+ 	unsigned long				flags;
+ 	u16					type;
+ 	u32					timeout;
++	u32					stats_last;	/* jiffies, 0: never */
+ 	struct rcu_head				rcu_head;
+ };
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -66,6 +66,35 @@
+ MODULE_PARM_DESC(offload_max_active,
+ 		 "Offload work items of each kind run at once (0: workqueue default)");
+ 
++/* Seconds between two counter reads of a flow in hardware (1: at each
++ * pass of the garbage collector, as upstream), except near its timeout.
++ */
++static unsigned int nf_flow_stats_interval = 5;
++
++static int nf_flow_stats_interval_set(const char *val,
++				      const struct kernel_param *kp)
++{
++	unsigned int n;
++	int err;
++
++	err = kstrtouint(val, 0, &n);
++	if (err)
++		return err;
++	if (n < 1 || n > 3600)
++		return -EINVAL;
++	WRITE_ONCE(*(unsigned int *)kp->arg, n);
++	return 0;
++}
++
++static const struct kernel_param_ops nf_flow_stats_interval_ops = {
++	.set = nf_flow_stats_interval_set,
++	.get = param_get_uint,
++};
++module_param_cb(nf_flow_stats_interval, &nf_flow_stats_interval_ops,
++		&nf_flow_stats_interval, 0644);
++MODULE_PARM_DESC(nf_flow_stats_interval,
++		 "Seconds between two counter reads of a flow in hardware (1 to 3600)");
++
+ struct flow_offload_work {
+ 	struct list_head	list;
+ 	enum flow_cls_command	cmd;
+@@ -1332,20 +1361,40 @@
+ 	flow_offload_queue_work(offload);
+ }
+ 
++/*
++ * A counter read of a flow left for later: read @since jiffies ago (@last
++ * 0: never read), one read every @iv jiffies at most, with half a pass of
++ * the collector (HZ) of slack, so that an interval of n seconds is a read
++ * every n passes, 1 a read at each pass. Never in the last @iv jiffies
++ * before its timeout (@delta): read at each pass there, as upstream all
++ * along, the activity seen by the hardware moves the timeout before the
++ * flow expires, whatever the interval.
++ */
++static bool nf_flow_stats_later(s32 delta, u32 last, u32 since, u32 iv)
++{
++	return last && since < iv - HZ / 2 && delta >= (s32)iv;
++}
++
+ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
+ 			   struct flow_offload *flow)
+ {
++	u32 iv = READ_ONCE(nf_flow_stats_interval) * HZ;
++	u32 now = nf_flowtable_time_stamp;
+ 	struct flow_offload_work *offload;
+ 	__s32 delta;
+ 
+ 	delta = nf_flow_timeout_delta(flow->timeout);
+ 	if ((delta >= (9 * flow_offload_get_timeout(flow)) / 10))
+ 		return;
++	if (nf_flow_stats_later(delta, flow->stats_last,
++				now - flow->stats_last, iv))
++		return;
+ 
+ 	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_STATS);
+ 	if (!offload)
+ 		return;
+ 
++	flow->stats_last = now;
+ 	flow_offload_queue_work(offload);
+ }
+ 

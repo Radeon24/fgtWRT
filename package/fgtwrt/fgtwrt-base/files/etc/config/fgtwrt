@@ -15,3 +15,13 @@
 #		option gain '1.000'
 #		option offset '22.5'
 #		option calibrated '0'		# 1 once measured
+#
+# Driver parameters: one section per catalog of /usr/share/fgtwrt/params/
+# (np6xlite, watchdog, rtc, rng, usb_host, pcie, ...), one option per
+# parameter, raw driver values (0/1 for the flags). No section or no
+# option: the default of the image, nothing is written. Values the driver
+# takes at run time apply on "/etc/init.d/fgtwrt reload"; the others at
+# the next boot. "/usr/libexec/fgtwrt-params status" lists every value.
+#	config params 'np6xlite'
+#		option ft_mtu_max '1500'	# applies at once
+#		option rx_buf '4096'		# applies at the next boot

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiWiFi 40F: difference to the FWF-40F-3G4G sets (same FortiSoC4 board and NP6XLite: same platform = same
+# functions). Applied on top of fwf40f-prod.diffconfig (production) or fwf40f-test.diffconfig, it changes only what
+# the FortiWiFi 40F hardware lacks:
+# - device profile fwf-40f instead of fwf-40f-3g4g: drops the LTE modem packages of that profile (qmi_wwan, cdc_mbim,
+#   option, qcserial, uqmi, umbim) and takes its own DTS; the radio packages stay (ath10k-ct and the QCA9984
+#   firmware, hostapd/wpad, wifi-scripts, mac80211, kmod-pcie-fsoc4);
+# - no LTE modem: luci-proto-qmi and qmi-utils not chosen (libqmi options of the FWF sets become inert).
+# Reproduce with:
+#   cat target/linux/fortisoc/fsoc4/fwf40f-prod.diffconfig target/linux/fortisoc/fsoc4/fwf40f.diffconfig > .config
+#   make defconfig
+# CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fwf-40f-3g4g is not set
+CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fwf-40f=y
+# CONFIG_PACKAGE_luci-proto-qmi is not set
+# CONFIG_PACKAGE_qmi-utils is not set

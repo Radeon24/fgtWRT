@@ -1,0 +1,70 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] arm64: errata: work around Cortex-A53 855873 in the kernel
+
+Cortex-A53 r0p3 and r0p4 have erratum 855873: an eviction might overtake
+a data cache clean to the same line. ARM leaves the workaround to the
+firmware (a CPUACTLR_EL1 bit set at EL3). On the FortiGate 80F that bit
+was read set on core 0 only, on the FortiGate 40F on no core (r0p4 cores
+on both), and their network drivers clean the cache for every DMA buffer.
+
+Add ARM64_ERRATUM_855873 (default n): r0p3 and r0p4 join the cores of
+ARM64_WORKAROUND_CLEAN_CACHE, which promotes DC CVAC and DC CVAU to
+DC CIVAC in the kernel and traps them at EL0, as for errata 826319,
+827319, 824069 and 819472. No register is written.
+
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -577,6 +577,29 @@
+ 
+ 	  If unsure, say Y.
+ 
++config ARM64_ERRATUM_855873
++	bool "Cortex-A53: 855873: An eviction might overtake a cache clean operation"
++	default n
++	select ARM64_WORKAROUND_CLEAN_CACHE
++	help
++	  This option adds an alternative code sequence to work around ARM
++	  erratum 855873 on Cortex-A53 parts r0p3 and r0p4.
++
++	  A cache line eviction might overtake a data cache clean operation
++	  to the same line, so that the clean does not reach the point of
++	  coherency (stale data seen by a device doing DMA).
++
++	  The workaround recommended by ARM sets a bit of CPUACTLR_EL1 in the
++	  firmware, at EL3. For a firmware that leaves it clear on some or all
++	  of the cores, this option promotes data cache clean instructions to
++	  data cache clean-and-invalidate in the kernel, as for errata 826319,
++	  827319, 824069 and 819472, and traps them at EL0.
++	  Please note that this does not necessarily enable the workaround,
++	  as it depends on the alternative framework, which will only patch
++	  the kernel if an affected CPU is detected.
++
++	  If unsure, say N.
++
+ config ARM64_ERRATUM_832075
+ 	bool "Cortex-A57: 832075: possible deadlock on mixing exclusive memory accesses with device loads"
+ 	default y
+--- a/arch/arm64/kernel/cpu_errata.c
++++ b/arch/arm64/kernel/cpu_errata.c
+@@ -415,6 +415,10 @@
+ 	/* Cortex-A53 r0p[01] : ARM errata 819472 */
+ 	MIDR_REV_RANGE(MIDR_CORTEX_A53, 0, 0, 1),
+ #endif
++#ifdef	CONFIG_ARM64_ERRATUM_855873
++	/* Cortex-A53 r0p[34] : ARM erratum 855873 */
++	MIDR_REV_RANGE(MIDR_CORTEX_A53, 0, 3, 4),
++#endif
+ 	{},
+ };
+ #endif
+@@ -620,7 +624,7 @@
+ const struct arm64_cpu_capabilities arm64_errata[] = {
+ #ifdef CONFIG_ARM64_WORKAROUND_CLEAN_CACHE
+ 	{
+-		.desc = "ARM errata 826319, 827319, 824069, or 819472",
++		.desc = "ARM errata 826319, 827319, 824069, 819472, or 855873",
+ 		.capability = ARM64_WORKAROUND_CLEAN_CACHE,
+ 		ERRATA_MIDR_RANGE_LIST(workaround_clean_cache),
+ 		.cpu_enable = cpu_enable_cache_maint_trap,

@@ -1,0 +1,98 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: bound the offload work items run at once
+
+The add, delete and stats offload workqueues are unbound with the
+default max_active (WQ_DFL_ACTIVE, 1024). A driver that lets one flow
+table command of each kind reach its table at a time (the NP6XLite
+driver does, so that its table lock is not fought over) gains nothing
+from more workers: under a high connection rate more than a thousand of
+them sleep in its callback, each wake-up a context switch, for no
+command done sooner.
+
+A module parameter, offload_max_active, sets max_active of the three
+queues together, at load and at run time (0: the workqueue default).
+Its default, 1, matches such a driver: one work item of each kind runs,
+the others wait queued in order instead of on a lock. The max_active
+attribute of each queue in sysfs stays available.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -20,6 +20,52 @@
+ static struct workqueue_struct *nf_flow_offload_del_wq;
+ static struct workqueue_struct *nf_flow_offload_stats_wq;
+ 
++/* Work items of each kind (insert, delete, counters) run at once; 0: the
++ * workqueue default (WQ_DFL_ACTIVE). A driver that lets one command of each
++ * kind reach its flow table at a time gains nothing from more: the other
++ * workers only sleep in its callback, each one a context switch. Applied
++ * to the three queues at once, also when changed at run time; the max_active
++ * attribute of each queue in sysfs stays the finer control.
++ */
++static unsigned int offload_max_active = 1;
++static bool nf_flow_offload_wq_live;	/* under kernel_param_lock */
++
++static void nf_flow_offload_max_active_apply(unsigned int n)
++{
++	int m = n ? n : WQ_DFL_ACTIVE;
++
++	if (!nf_flow_offload_wq_live)
++		return;
++	workqueue_set_max_active(nf_flow_offload_add_wq, m);
++	workqueue_set_max_active(nf_flow_offload_del_wq, m);
++	workqueue_set_max_active(nf_flow_offload_stats_wq, m);
++}
++
++static int nf_flow_offload_max_active_set(const char *val,
++					  const struct kernel_param *kp)
++{
++	unsigned int n;
++	int err;
++
++	err = kstrtouint(val, 0, &n);
++	if (err)
++		return err;
++	if (n > WQ_UNBOUND_MAX_ACTIVE)
++		return -EINVAL;
++	*(unsigned int *)kp->arg = n;
++	nf_flow_offload_max_active_apply(n);
++	return 0;
++}
++
++static const struct kernel_param_ops nf_flow_offload_max_active_ops = {
++	.set = nf_flow_offload_max_active_set,
++	.get = param_get_uint,
++};
++module_param_cb(offload_max_active, &nf_flow_offload_max_active_ops,
++		&offload_max_active, 0644);
++MODULE_PARM_DESC(offload_max_active,
++		 "Offload work items of each kind run at once (0: workqueue default)");
++
+ struct flow_offload_work {
+ 	struct list_head	list;
+ 	enum flow_cls_command	cmd;
+@@ -1426,6 +1472,11 @@
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_stats_wq;
+ 
++	kernel_param_lock(THIS_MODULE);
++	nf_flow_offload_wq_live = true;
++	nf_flow_offload_max_active_apply(offload_max_active);
++	kernel_param_unlock(THIS_MODULE);
++
+ 	return 0;
+ 
+ err_stats_wq:
+@@ -1437,6 +1488,10 @@
+ 
+ void nf_flow_table_offload_exit(void)
+ {
++	kernel_param_lock(THIS_MODULE);
++	nf_flow_offload_wq_live = false;
++	kernel_param_unlock(THIS_MODULE);
++
+ 	destroy_workqueue(nf_flow_offload_add_wq);
+ 	destroy_workqueue(nf_flow_offload_del_wq);
+ 	destroy_workqueue(nf_flow_offload_stats_wq);

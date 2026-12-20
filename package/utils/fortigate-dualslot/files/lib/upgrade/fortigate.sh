@@ -73,8 +73,15 @@
 #   FGT_SLOT_SIZE         expected size of that partition (sectors)
 #   FGT_SLOT_IMAGE        image written in the header: 0 or 1
 #   FGT_IMAGE_NAME        name of the image written in the header
+#   FGT_IMAGE_MEMBER      name of the gzip member of the TFTP image of
+#                         this board (FORTIGATE_MODEL of the image
+#                         recipe, the name its boot loader checks): an
+#                         image whose member has another name is
+#                         refused (74, not forceable)
 #   FGT_WW_EXPECTED       expected witness of the write windows, after
-#                         the state word (see fgt_ww_read)
+#                         the state word (see fgt_ww_read); several
+#                         admitted witnesses (geometries of the slot)
+#                         are separated by "|"
 #   FGT_HEADER_FORBIDDEN  header bytes never to change, on top of the
 #                         boot flags, the magic and the other image
 #   FGT_SLOT_NONDEFAULT   1: refuse unless the target slot is not the
@@ -148,7 +155,8 @@
 # overridden from the environment, for a test harness on a PC only:
 # FGT_SYS_BLOCK, FGT_SYS_CLASS_BLOCK, FGT_SYS_MODULE, FGT_DEV,
 # FGT_PROC_MOUNTS, FGT_PROC_CMDLINE, FGT_DT_BASE, FGT_DROP_CACHES,
-# FGT_SECTOR0, and the directory of the temporary files: FGT_TMP.
+# FGT_SECTOR0, and the directory under which the private directory of
+# the temporary files is made: FGT_TMP.
 
 # Kill switch: set to 0 to refuse every upgrade (not forceable).
 FGT_DUALSLOT_CONFIRMED=1
@@ -160,6 +168,8 @@ FGT_NAME_LEN=32
 FGT_BUILD_LEN=4
 # Direct I/O on sector 0 (never busybox dd: not direct at bs=512)
 FGT_SECTOR0="${FGT_SECTOR0:-fgt-sector0}"
+# Admitted witness matched by fgt_ww_is (one of FGT_WW_EXPECTED)
+FGT_WW_FORM=""
 # Description of rootfs_data in the device tree, or on the kernel
 # command line when there is no such node
 FGT_DT_COMPAT=fortinet,disk-rootfs-data
@@ -179,6 +189,16 @@ FGT_PROC_CMDLINE="${FGT_PROC_CMDLINE:-/proc/cmdline}"
 FGT_DT_BASE="${FGT_DT_BASE:-/sys/firmware/devicetree/base}"
 FGT_DROP_CACHES="${FGT_DROP_CACHES:-/proc/sys/vm/drop_caches}"
 FGT_TMP="${FGT_TMP:-/tmp}"
+# Private directory of the temporary files of this run, made by mktemp
+# (mode 0700) under FGT_TMP: no file name another account of the system
+# could create or change first. Set by fgt_tmpd, before any subshell.
+FGT_TMPD=
+
+fgt_tmpd() {
+	[ -n "$FGT_TMPD" ] && [ -d "$FGT_TMPD" ] && return 0
+	FGT_TMPD="$(mktemp -d "$FGT_TMP/fortigate.XXXXXX")" && [ -d "$FGT_TMPD" ] ||
+		{ FGT_TMPD=; fgt_refuse "cannot create a temporary directory in $FGT_TMP"; return 1; }
+}
 
 # Hexadecimal dump of <count> bytes at <offset> of a file or a stream
 fgt_hex() { # <offset> <count> [<file>]
@@ -277,6 +297,9 @@ fgt_check_settings() {
 	esac
 	[ -n "$FGT_BOARD" ] && [ -n "$FGT_IMAGE_NAME" ] &&
 		[ -n "$FGT_WW_EXPECTED" ] || return 1
+	case "$FGT_IMAGE_MEMBER" in
+	""|*[!A-Za-z0-9_-]*) return 1 ;;
+	esac
 	case "$FGT_SLOT_LBA$FGT_SLOT_SIZE$FGT_DISK_SECTORS" in
 	*[!0-9]*) return 1 ;;
 	esac
@@ -484,13 +507,27 @@ fgt_ww_read() {
 	return 0
 }
 
-# True when the witness is exactly "<state> FGT_WW_EXPECTED" (state
-# "disarmed" or "armed"); also loads the windows for fgt_ww_covers and
-# fgt_ww_bytes_cover
+# True when the witness is exactly "<state> <form>" (state "disarmed"
+# or "armed"), <form> being one of the admitted witnesses of
+# FGT_WW_EXPECTED (separated by "|"); the first match is kept in
+# FGT_WW_FORM, and later calls in the same shell admit that form only.
+# Also loads the windows for fgt_ww_covers and fgt_ww_bytes_cover
 fgt_ww_is() { # <state>
+	local rest form
+
 	fgt_ww_read || return 1
-	[ "$FGT_WW_STATE" = "$1" ] &&
-		[ "$FGT_WW_LINE" = "$1 $FGT_WW_EXPECTED" ]
+	[ "$FGT_WW_STATE" = "$1" ] || return 1
+	rest="$FGT_WW_EXPECTED|"
+	while [ -n "$rest" ]; do
+		form="${rest%%|*}"
+		rest="${rest#*|}"
+		[ -n "$form" ] || continue
+		[ -z "$FGT_WW_FORM" ] || [ "$form" = "$FGT_WW_FORM" ] || continue
+		[ "$FGT_WW_LINE" = "$1 $form" ] || continue
+		FGT_WW_FORM="$form"
+		return 0
+	done
+	return 1
 }
 
 # True when the session windows cover <start>+<count> sectors of the
@@ -795,6 +832,30 @@ fgt_check_disk() { # <sector 0 file>
 	fi
 }
 
+# Checks that the TFTP image is one of this board: the name of its gzip
+# member (FNAME of the gzip header, RFC 1952: flag 0x08 set, 0x04 FEXTRA
+# clear, the zero-terminated name right after the 10-byte header) must be
+# FGT_IMAGE_MEMBER exactly. The images of this tree are made by gzip -N
+# with the model as the name, the one the boot loader of that model checks
+# in TFTP. Every slot has the same size on these boards, so the checks of
+# the container alone would let the image of another model through (or a
+# stock firmware image, whose member name is longer): it would be made the
+# default slot and would not boot.
+fgt_check_member() { # <image>
+	local want got flg
+
+	want="$(printf '%s' "$FGT_IMAGE_MEMBER" | hexdump -v -e '1/1 "%02x"')00"
+	flg="$(fgt_hex 3 1 "$1")"
+	case "$flg" in
+	[0-9a-f][0-9a-f]) ;;
+	*) flg=00 ;;
+	esac
+	got="$(fgt_hex 10 $((${#want} / 2)) "$1")"
+	[ "$(fgt_hex 0 3 "$1")" = 1f8b08 ] &&
+		[ $((0x$flg & 0x0c)) = 8 ] && [ "$got" = "$want" ] ||
+		{ fgt_refuse "not an image of this board (the name of its gzip member is not $FGT_IMAGE_MEMBER)"; return 1; }
+}
+
 # Checks the TFTP image: gzip stream, MBR, partition 0 of the size of
 # the target slot holding an ext file system (not 64bit), no larger
 # than the slot (with persistence: than the room before rootfs_data,
@@ -802,8 +863,11 @@ fgt_check_disk() { # <sector 0 file>
 # enough to hold it. Prints "<offset> <length>": offset of partition 0,
 # size of its file system (from the superblock).
 fgt_check_container() { # <image>
-	local img="$1" mbr="$FGT_TMP/fortigate-image.mbr"
-	local sb="$FGT_TMP/fortigate-image.sb" lba sectors blocks logbs len room
+	local img="$1" mbr="$FGT_TMPD/image.mbr"
+	local sb="$FGT_TMPD/image.sb" lba sectors blocks logbs len room
+
+	[ -n "$FGT_TMPD" ] && [ -d "$FGT_TMPD" ] ||
+		{ fgt_refuse "no temporary directory"; return 1; }
 	local incompat
 
 	get_image "$img" | head -c 512 > "$mbr"
@@ -1013,8 +1077,26 @@ fgt_s0_state() { # <s0> <new> <read>
 	fi
 }
 
+# The check alone (sysupgrade -T, the validation of LuCI) leaves nothing
+# behind: its private directory is removed on every return. No trap, this
+# file being sourced by sysupgrade, whose traps stay its own. The upgrade
+# keeps its directory: the saved boot sector it names stays readable until
+# the reboot.
 fgt_check_image() { # <image>
-	local s0="$FGT_TMP/fortigate-s0.check"
+	local rc made=
+
+	[ -n "$FGT_TMPD" ] && [ -d "$FGT_TMPD" ] || made=1
+	fgt_check_image_run "$@"
+	rc=$?
+	if [ -n "$made" ] && [ -n "$FGT_TMPD" ]; then
+		rm -rf "$FGT_TMPD"
+		FGT_TMPD=
+	fi
+	return $rc
+}
+
+fgt_check_image_run() { # <image>
+	local s0
 
 	if [ "$FGT_DUALSLOT_CONFIRMED" != 1 ]; then
 		echo "$FGT_BOARD: installing to the boot disk is disabled."
@@ -1033,14 +1115,17 @@ fgt_check_image() { # <image>
 		[ "$SAVE_CONFIG" != 1 ] ||
 			{ fgt_refuse "no configuration is kept on this board: use sysupgrade -n"; return 74; }
 	fi
+	fgt_tmpd || return 74
+	s0="$FGT_TMPD/s0.check"
 	fgt_check_disk "$s0" || return 74
+	# Not forceable by sysupgrade -F
+	fgt_check_member "$1" || return 74
 	fgt_check_container "$1" > /dev/null || return 1
 }
 
 fgt_do_upgrade() { # <image>
 	local img="$1"
-	local s0="$FGT_TMP/fortigate-s0.bak" new="$FGT_TMP/fortigate-s0.new"
-	local rb="$FGT_TMP/fortigate-s0.read"
+	local s0 new rb
 	local name part ofs len sum loop backup=""
 
 	[ "$FGT_DUALSLOT_CONFIRMED" = 1 ] ||
@@ -1051,8 +1136,11 @@ fgt_do_upgrade() { # <image>
 		{ fgt_refuse "bad list of writable header bytes"; return 74; }
 	[ "$FGT_PERSIST" = 1 ] || [ -z "$UPGRADE_BACKUP" ] ||
 		{ fgt_refuse "no configuration is kept on this board: use sysupgrade -n"; return 74; }
+	fgt_tmpd || return 74
+	s0="$FGT_TMPD/s0.bak" new="$FGT_TMPD/s0.new" rb="$FGT_TMPD/s0.read"
 	fgt_check_disk "$s0" || return 74
 	name="$(fgt_image_name)"
+	fgt_check_member "$img" || return 74
 	part="$(fgt_check_container "$img")" || return 1
 	ofs="${part% *}"; len="${part#* }"
 	# rootfs_data: no loop device left on the disk (stage2 unmounts

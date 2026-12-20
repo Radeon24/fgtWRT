@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiWiFi 40F-3G4G: the radio (QCA9984, phy0) with a country and no
+# access point. Country: US, the one of the board data of the radio, as
+# the default of the board data and on the radios without a country;
+# change it with "fwf40f-wifi-country <CC>" (or the country option of
+# the radio in /etc/config/wireless) to the country of use before
+# enabling an interface. The default wireless configuration leaves every
+# interface disabled (no SSID, no key). A configuration kept by a
+# sysupgrade belongs to the operator: replayed then, this script changes
+# neither an interface nor a country already set. Turning the radio on:
+# set an SSID, an encryption and a key on default_radio0 (LuCI:
+# Network > Wireless), then
+# "uci set wireless.default_radio0.disabled=0; uci commit; wifi".
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+fortinet,fwf40f|fortinet,fwf40f-3g4g) ;;
+*) exit 0 ;;
+esac
+
+/usr/sbin/fwf40f-wifi-country -k US || exit 1
+exit 0

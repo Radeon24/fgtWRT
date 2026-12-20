@@ -2063,6 +2063,9 @@ config BUSYBOX_DEFAULT_FEATURE_DEVFS
 config BUSYBOX_DEFAULT_DEVMEM
 	bool
 	default n
+config BUSYBOX_DEFAULT_FEATURE_DEVMEM_READ_ONLY
+	bool
+	default n
 config BUSYBOX_DEFAULT_FBSPLASH
 	bool
 	default n
@@ -2107,6 +2110,7 @@ config BUSYBOX_DEFAULT_HEXEDIT
 	default n
 config BUSYBOX_DEFAULT_I2CGET
 	bool
+	default y if TARGET_fortisoc_fsoc4
 	default n
 config BUSYBOX_DEFAULT_I2CSET
 	bool
@@ -2116,6 +2120,7 @@ config BUSYBOX_DEFAULT_I2CDUMP
 	default n
 config BUSYBOX_DEFAULT_I2CDETECT
 	bool
+	default y if TARGET_fortisoc_fsoc4
 	default n
 config BUSYBOX_DEFAULT_I2CTRANSFER
 	bool

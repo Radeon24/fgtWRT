@@ -21,6 +21,35 @@ fortinet,fg60e)
 	ucidef_set_interface "dmz" device "dmz" protocol "none"
 	ucidef_set_interface "wan2" device "wan2" protocol "none"
 	;;
+fortinet,fg40f)
+	# No switch: every front port is a MAC port of the network processor,
+	# each its own netdev (wan, lan1, lan2, lan3, a). lan1 lan2 lan3 and a
+	# are bridged to the LAN in software with the usual OpenWrt defaults;
+	# wan is the WAN.
+	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 a" "wan"
+	;;
+fortinet,fg80f)
+	# As on the 40F, no switch: every front port is a MAC port of the
+	# network processor, each its own netdev (wan1, wan2, internal1-6,
+	# a, b). internal1-6 are bridged to the LAN in software with the
+	# usual OpenWrt defaults, wan1 is the WAN; wan2, a and b are left
+	# unconfigured (a and b are the FortiLink pair of the stock
+	# firmware). The two SFP cages are not driven yet.
+	ucidef_set_interfaces_lan_wan \
+		"internal1 internal2 internal3 internal4 internal5 internal6" "wan1"
+	ucidef_set_interface "wan2" device "wan2" protocol "none"
+	ucidef_set_interface "a" device "a" protocol "none"
+	ucidef_set_interface "b" device "b" protocol "none"
+	;;
+fortinet,fgt40f-3g4g|\
+fortinet,fwf40f|\
+fortinet,fwf40f-3g4g)
+	# The ports of the 40F, set up as on it. A radio gets its default
+	# wireless configuration from wifi-scripts once its driver is bound;
+	# an LTE modem (wwan0, /dev/cdc-wdm0) gets its wwan interface from
+	# /etc/uci-defaults/30_fwf40f-wwan (proto qmi, wan zone).
+	ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 a" "wan"
+	;;
 fortinet,fg90d)
 	# The fourteen internal ports form one DSA tree over the two
 	# BCM53128 (internal1-7 on the switch of link 2 of the network

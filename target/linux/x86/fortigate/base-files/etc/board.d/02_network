@@ -13,8 +13,8 @@ fortinet,fg100d)
 	# ports of the switch are DSA user ports named as their labels, laid
 	# out as on the stock firmware: port1-16 in br-lan (no VLAN
 	# filtering, no bridge-vlan), wan1 the WAN, wan2 a second WAN (DHCP
-	# client, default route behind the one of wan1: metric 10; not in a
-	# zone of the firewall, add it to the wan zone to use it), dmz, ha1
+	# client, default route behind the one of wan1: metric 10; put into
+	# the wan zone of the firewall by /etc/uci-defaults/96-fg100d-wan2), dmz, ha1
 	# and ha2 interfaces of their own, left unconfigured (as dmz and wan2
 	# on the other FortiGate boards). mgmt, the DSA user port of MGMT
 	# when the driver is loaded with it (option mgmt of

@@ -1,0 +1,17 @@
+{
+	"id": "fg40f",
+	"name": "FortiGate 40F",
+	"fan": null,
+	"usb": {
+		"host": true,
+		"gadget": null
+	},
+	"np": {
+		"module": "fortinet_np6xlite",
+		"params": [ "lf_mode", "ft_mtu_max", "host_guard_flows", "lag", "ipsec_out_offload", "mcast_offload" ]
+	},
+	"leds": [],
+	"leds_missing": [],
+	"button": null,
+	"watchdog": "fsoc3-wdt"
+}

@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 40F-3G4G boards: the LTE modem is off at boot (its device tree).
+# It is turned on before netifd starts when the wwan interface (proto qmi,
+# /etc/uci-defaults/30_fwf40f-wwan) comes up at boot (auto not 0, not
+# disabled): netifd then brings wwan up once /dev/cdc-wdm0 appears (wwan
+# hotplug). Turned off at shutdown, as the boot loader expects it.
+
+START=19
+STOP=91
+
+wwan_at_boot() {
+	[ -n "$(uci -q get network.wwan)" ] || return 1
+	[ "$(uci -q get network.wwan.auto)" != 0 ] || return 1
+	[ "$(uci -q get network.wwan.disabled)" != 1 ] || return 1
+}
+
+start() {
+	[ -w /sys/class/gpio/lte-power/value ] || return 0
+	wwan_at_boot || return 0
+	/usr/sbin/fwf40f-lte on > /dev/null
+}
+
+stop() {
+	[ -w /sys/class/gpio/lte-power/value ] || return 0
+	/usr/sbin/fwf40f-lte off > /dev/null
+}

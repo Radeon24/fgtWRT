@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2006 OpenWrt.org
+#
+# FortiSOC: as the generic file, but INITRAMFS is set only when the
+# device tree describes no rootfs_data (/lib/functions/fortisoc.sh).
+# INITRAMFS tells preinit and procd that the system runs from RAM for
+# good; with a rootfs_data, preinit mounts the persistent overlay and
+# procd then reports the real rootfs_type ("system board"). Whenever
+# the test cannot run, INITRAMFS is set as before: preinit checks the
+# device tree again and mounts the overlay all the same.
+
+if mount -t sysfs sysfs /sys; then
+	. /lib/functions/fortisoc.sh
+	fortisoc_rootfs_data_node > /dev/null || export INITRAMFS=1
+	umount /sys || umount -l /sys
+else
+	export INITRAMFS=1
+fi
+
+# switch to tmpfs to allow run daemons in jail on initramfs boot
+DIRS=$(echo *)
+NEW_ROOT=/new_root
+
+mkdir -p $NEW_ROOT
+mount -t tmpfs tmpfs $NEW_ROOT
+
+cp -pr $DIRS $NEW_ROOT
+
+exec switch_root $NEW_ROOT /sbin/init

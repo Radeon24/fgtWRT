@@ -1,0 +1,20 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] i2c: allow the FortiSOC3 I2C driver on the FortiSOC4
+
+The FortiSOC4 keeps the two I2C controllers of the FortiSOC3, same
+registers; the driver derives the SCL widths from the input clock there
+(fortinet,fsoc4-i2c).
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -679,7 +679,7 @@
+ 
+ config I2C_FSOC3
+ 	tristate "Fortinet FortiSOC3 I2C controller"
+-	depends on ARCH_FSOC3 || COMPILE_TEST
++	depends on ARCH_FSOC3 || ARCH_FSOC4 || COMPILE_TEST
+ 	depends on OF
+ 	help
+ 	  If you say yes to this option, support will be included for the

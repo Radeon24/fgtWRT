@@ -1,0 +1,39 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] usb: xhci: hook up the Fortinet FortiSOC4 xHCI glue
+
+Build xhci-fsoc4 (USB_XHCI_FSOC4).
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/usb/host/Kconfig
++++ b/drivers/usb/host/Kconfig
+@@ -61,6 +61,19 @@
+ 
+ 	  If unsure, say N.
+ 
++config USB_XHCI_FSOC4
++	tristate "xHCI glue for the Fortinet FortiSOC4"
++	depends on USB_XHCI_PLATFORM && (ARCH_FSOC4 || COMPILE_TEST)
++	depends on OF && MFD_SYSCON
++	help
++	  Glue of the xHCI controller of the Fortinet FortiSOC4 (FortiGate
++	  40F): enables its clock and takes it out of reset through the
++	  system manager, then creates the generic-xhci device described
++	  under its node.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called xhci-fsoc4.
++
+ config USB_XHCI_HISTB
+ 	tristate "xHCI support for HiSilicon STB SoCs"
+ 	depends on USB_XHCI_PLATFORM && (ARCH_HISI || COMPILE_TEST)
+--- a/drivers/usb/host/Makefile
++++ b/drivers/usb/host/Makefile
+@@ -75,6 +75,7 @@
+ obj-$(CONFIG_USB_XHCI_PCI_RENESAS)	+= xhci-pci-renesas.o
+ obj-$(CONFIG_USB_XHCI_PLATFORM) += xhci-plat-hcd.o
+ obj-$(CONFIG_USB_XHCI_HISTB)	+= xhci-histb.o
++obj-$(CONFIG_USB_XHCI_FSOC4)	+= xhci-fsoc4.o
+ obj-$(CONFIG_USB_XHCI_RCAR)	+= xhci-rcar-hcd.o
+ obj-$(CONFIG_USB_XHCI_MTK)	+= xhci-mtk-hcd.o
+ obj-$(CONFIG_USB_XHCI_TEGRA)	+= xhci-tegra.o

@@ -3,7 +3,7 @@
 		"description": "Grant access to the FortiGate specific settings",
 		"read": {
 			"ubus": {
-				"luci.fgtwrt": [ "status" ]
+				"luci.fgtwrt": [ "status", "params" ]
 			},
 			"uci": [ "fgtwrt" ]
 		},

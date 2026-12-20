@@ -230,7 +230,42 @@ static_assert(sizeof(struct fnp4l_sa_cmd) % 8 == 0);
  */
 #define NP4L_SA_BYTES_JUMP	SZ_256M
 /* Renegotiation before the sequence number runs out (soft limit) */
-#define NP4L_SA_SN_SOFT		0xfffe0000
+#define NP4L_SA_SN_SOFT		0xe0000000
+/*
+ * A jump is not taken at once, but a run of NP4L_SA_JUMP_N messages that
+ * agree with each other (each one at most NP4L_SA_BYTES_JUMP past the one
+ * before) is: after a message lost (host queue full) every later one
+ * jumps, and the count would never move again, nor a byte limit expire.
+ */
+#define NP4L_SA_JUMP_N		3
+
+/* Whether a byte count @bytes is taken over @old; @bad/@bad_n: the jumps seen in a row */
+static inline bool fnp4l_sa_bytes_take(u64 old, u64 bytes, u64 *bad, u8 *bad_n)
+{
+	if (bytes >= old && bytes - old <= NP4L_SA_BYTES_JUMP) {
+		*bad_n = 0;
+		return true;
+	}
+	if (bytes < old) {		/* never back */
+		*bad_n = 0;
+		return false;
+	}
+	if (*bad_n && bytes >= *bad && bytes - *bad <= NP4L_SA_BYTES_JUMP)
+		(*bad_n)++;
+	else
+		*bad_n = 1;
+	*bad = bytes;
+	if (*bad_n < NP4L_SA_JUMP_N)
+		return false;
+	*bad_n = 0;
+	return true;
+}
+
+/* Whether a count reached the lower of the soft and hard limit (xfrm_state_check_expire() then) */
+static inline bool fnp4l_sa_lft_near(u64 n, u64 soft, u64 hard)
+{
+	return n >= min(soft, hard);
+}
 
 struct fnp4l_ipsec_msg {
 	u8 src;
@@ -263,6 +298,8 @@ struct fnp4l_sa {
 	struct u64_stats_sync syncp;
 	u64_stats_t bytes, packets;
 	u32 sn;				/* last sequence number reported */
+	u64 bad;			/* byte count of the last jump not taken */
+	u8 bad_n;			/* jumps in a row (fnp4l_sa_bytes_take) */
 	/* Outbound */
 	u32 seq;			/* order of creation */
 	struct list_head tx_node;	/* ips->tx_sas[port], RCU, tx_lock */
@@ -641,6 +678,15 @@ static void fnp4l_sa_desc_fill(struct fnp4l_sa_desc *desc,
 }
 
 /*
+ * HMAC-MD5-96 and 3DES-CBC are weak: refused unless asked for. Read at
+ * each SA added.
+ */
+static bool ipsec_weak_algos;
+module_param(ipsec_weak_algos, bool, 0644);
+MODULE_PARM_DESC(ipsec_weak_algos,
+		 "also offload SAs with HMAC-MD5-96 or 3DES-CBC (default off: weak, such an SA is refused, its offload fails). Note: inbound SAs are offloaded without anti-replay (replay-window 0 only): a captured ESP packet can be replayed while its SA lives");
+
+/*
  * What the engine offloads, as tested on hardware: IPv4 ESP tunnels,
  * without ESN, NAT-T nor anti-replay (FIXME: never tried), AES-CBC or
  * 3DES-CBC with HMAC-MD5-96, HMAC-SHA1-96 or HMAC-SHA256-128.
@@ -672,6 +718,14 @@ static int fnp4l_sa_check(struct net_device *ndev, struct xfrm_state *x,
 	if (x->props.flags & XFRM_STATE_ESN) {
 		NL_SET_ERR_MSG_MOD(extack, "ESN is not supported");
 		return -EINVAL;
+	}
+	/*
+	 * A migrated or re-added outbound SA carries its sequence number: the
+	 * engine would start again from 1, a replay for the peer
+	 */
+	if (!in && (x->replay.oseq || (x->replay_esn && x->replay_esn->oseq))) {
+		NL_SET_ERR_MSG_MOD(extack, "outbound SA added with a sequence number: not offloaded");
+		return -EOPNOTSUPP;
 	}
 	if (x->encap) {
 		NL_SET_ERR_MSG_MOD(extack, "encapsulation (NAT-T) is not supported");
@@ -714,6 +768,10 @@ static int fnp4l_sa_check(struct net_device *ndev, struct xfrm_state *x,
 		return -EINVAL;
 	}
 	*algs = enc | auth;
+	if ((enc == NP4L_SA_ENC_3DES || auth == NP4L_SA_AUTH_MD5) && !READ_ONCE(ipsec_weak_algos)) {
+		NL_SET_ERR_MSG_MOD(extack, "HMAC-MD5 or 3DES not offloaded (ipsec_weak_algos)");
+		return -EOPNOTSUPP;
+	}
 
 	if (netif_is_lag_port(ndev)) {
 		NL_SET_ERR_MSG_MOD(extack, "port is in a bond");
@@ -1267,7 +1325,7 @@ static bool fnp4l_sel_match(const struct xfrm_selector *sel,
 /*
  * Whether the selector of SA @x covers the frame @skb, network header in
  * front, as xfrm checks it for an SA it decrypts itself: in packet offload
- * the policy check of xfrm takes the frame on the word of the driver, and
+ * the policy check of xfrm checks it again (fnp4l_ipsec_rx_skb), and
  * the engine only checks the ICV. The ports are those xfrm takes; those
  * of a fragment are not known here and are not checked. A frame that is
  * not IPv4 is not covered by an IPv4 selector.
@@ -1323,7 +1381,7 @@ static bool fnp4l_ipsec_rx_sel(struct sk_buff *skb,
 
 /*
  * Attach the SA @x to the frame, which the engine has decrypted and
- * checked: the policy check of xfrm then takes it as is. The reference
+ * checked: the policy check of xfrm then checks it in full. The reference
  * goes with it. False if the frame must be dropped (not covered by the
  * selector of the SA, no sec_path, or a full one, counted as xfrm does):
  * the reference is then dropped too.
@@ -1331,7 +1389,6 @@ static bool fnp4l_ipsec_rx_sel(struct sk_buff *skb,
 bool fnp4l_ipsec_rx_skb(struct fnp4l_ipsec *ips, struct sk_buff *skb,
 			struct xfrm_state *x)
 {
-	struct xfrm_offload *xo;
 	struct sec_path *sp;
 
 	if (unlikely(!fnp4l_ipsec_rx_sel(skb, x))) {
@@ -1347,17 +1404,21 @@ bool fnp4l_ipsec_rx_skb(struct fnp4l_ipsec *ips, struct sk_buff *skb,
 		xfrm_state_put(x);
 		return false;
 	}
-	if (unlikely(sp->len == XFRM_MAX_DEPTH)) {
+	if (unlikely(sp->len == XFRM_MAX_DEPTH || sp->olen)) {
 		secpath_reset(skb);
 		XFRM_INC_STATS(dev_net(skb->dev), LINUX_MIB_XFRMINBUFFERERROR);
 		xfrm_state_put(x);
 		return false;
 	}
+	/*
+	 * The SA alone, no offload state (sp->olen not raised): the stack
+	 * checks the frame as one decrypted in software (__xfrm_policy_check:
+	 * selector of the SA, in or fwd policy, templates). CRYPTO_DONE |
+	 * CRYPTO_SUCCESS on a packet offload SA would make
+	 * __xfrm_policy_check2() accept it with nothing checked, a contract
+	 * for devices that enforce the inbound policy themselves.
+	 */
 	sp->xvec[sp->len++] = x;
-	sp->olen++;
-	xo = xfrm_offload(skb);
-	xo->flags = CRYPTO_DONE;
-	xo->status = CRYPTO_SUCCESS;
 
 	/*
 	 * FIXME: what the engine puts in the MAC header of a
@@ -2074,7 +2135,7 @@ bool fnp4l_ipsec_msg(struct fnp4l_ipsec *ips, const void *buf,
 			((u64)FIELD_GET(NP4L_MSG_VOL_HI, le32_to_cpu(msg->hi)) << 16 |
 			 le16_to_cpu(msg->lo));
 		old = u64_stats_read(&sa->bytes);
-		if (bytes < old || bytes - old > NP4L_SA_BYTES_JUMP) {
+		if (!fnp4l_sa_bytes_take(old, bytes, &sa->bad, &sa->bad_n)) {
 			/*
 			 * About one a second per busy SA: counted, the raw
 			 * message logged once only. One line each time, on a
@@ -2122,8 +2183,10 @@ bool fnp4l_ipsec_msg(struct fnp4l_ipsec *ips, const void *buf,
 	}
 
 	/* Lifetimes: see xfrm_state_check_expire(), which reads the counts */
-	if (check && (u64_stats_read(&sa->bytes) >= x->lft.soft_byte_limit ||
-		      u64_stats_read(&sa->packets) >= x->lft.soft_packet_limit))
+	if (check && (fnp4l_sa_lft_near(u64_stats_read(&sa->bytes), x->lft.soft_byte_limit,
+					x->lft.hard_byte_limit) ||
+		      fnp4l_sa_lft_near(u64_stats_read(&sa->packets), x->lft.soft_packet_limit,
+					x->lft.hard_packet_limit)))
 		xfrm_state_check_expire(x);
 unlock:
 	spin_unlock(&x->lock);

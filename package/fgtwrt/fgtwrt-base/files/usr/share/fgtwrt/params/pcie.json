@@ -1,0 +1,138 @@
+{
+	"section": "pcie",
+	"title": "PCIe root complex",
+	"module": "pcie_fsoc4",
+	"kmod": "pcie-fsoc4",
+	"params": [
+		{
+			"name": "perst_ms",
+			"type": "uint",
+			"default": 22,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 1000,
+			"desc": "PERST# assertion time (ms)"
+		},
+		{
+			"name": "perst_post_ms",
+			"type": "uint",
+			"default": 11,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 1000,
+			"desc": "Time after the PERST# release, before the PHY reset release (ms)"
+		},
+		{
+			"name": "settle_ms",
+			"type": "uint",
+			"default": 10,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 1000,
+			"desc": "Time after the PHY mode write (ms)"
+		},
+		{
+			"name": "link_ms",
+			"type": "uint",
+			"default": 1000,
+			"apply": "load",
+			"level": "expert",
+			"min": 100,
+			"max": 10000,
+			"desc": "Time given to the link to come up (ms)"
+		},
+		{
+			"name": "log_ms",
+			"type": "uint",
+			"default": 0,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1000,
+			"desc": "Pause after the debug line of each system manager write (ms; 200 lets a 9600 baud console drain)"
+		},
+		{
+			"name": "serdes_stock",
+			"type": "bool",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Power the PHY up first"
+		},
+		{
+			"name": "fixup_bios",
+			"type": "bool",
+			"default": 0,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Size and place the BARs found before the scan"
+		},
+		{
+			"name": "rc_bars",
+			"type": "bool",
+			"default": 0,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Show the BARs of the root port to the PCI core"
+		},
+		{
+			"name": "rc_setup",
+			"type": "bool",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Program the root port once the link is up"
+		},
+		{
+			"name": "rc_mode",
+			"type": "int",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 2,
+			"desc": "Write mode of the link control word (0: left, 1: always written, 2: fewest writes)"
+		},
+		{
+			"name": "phy_mode",
+			"type": "bool",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Set the PHY mode (0: stop the bring-up before it, nothing scanned)"
+		},
+		{
+			"name": "stage",
+			"type": "int",
+			"default": 1,
+			"apply": "image",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Bring-up stage (1: bring up and scan); set by the image"
+		},
+		{
+			"name": "verbose",
+			"type": "bool",
+			"default": 1,
+			"apply": "image",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Log every link side access; set by the image"
+		}
+	]
+}

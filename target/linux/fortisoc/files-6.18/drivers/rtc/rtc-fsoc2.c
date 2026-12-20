@@ -22,6 +22,14 @@
  * This driver never accesses it: it only reads and writes the three
  * registers above, one whole register at a time. How the clock handles
  * leap years and centuries is not known: the range is kept to 2000-2099.
+ *
+ * The clock is read; setting the time is off by default and needs the
+ * allow_write parameter (rtc_fsoc2.allow_write=1 on the command line, or
+ * /sys/module/rtc_fsoc2/parameters/allow_write), as on the FortiSOC3: all
+ * three registers are battery-backed, the control register is written by
+ * read-modify-write, and a wrong write outlives power cycles. Without it,
+ * set_time returns -EACCES and nothing is written (hwclock -w at shutdown
+ * included).
  */
 
 #include <linux/bitfield.h>
@@ -47,6 +55,11 @@
 
 #define FSOC2_RTC_CTRL_EN	BIT(0)
 #define FSOC2_RTC_CTRL_RUNNING	BIT(8)
+
+static bool allow_write;
+module_param(allow_write, bool, 0644);
+MODULE_PARM_DESC(allow_write,
+		 "Allow setting the battery-backed time (default: off)");
 
 /* How long bit 8 of the control register may take to follow bit 0 */
 #define FSOC2_RTC_POLL_US	1000
@@ -94,6 +107,9 @@ static int fsoc2_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	unsigned int year = tm->tm_year + 1900;
 	u32 ctrl, val, time, date;
 	int ret, err;
+
+	if (!READ_ONCE(allow_write))
+		return -EACCES;
 
 	time = FIELD_PREP(FSOC2_RTC_TIME_SEC, tm->tm_sec) |
 	       FIELD_PREP(FSOC2_RTC_TIME_MIN, tm->tm_min) |
@@ -144,6 +160,8 @@ static int fsoc2_rtc_probe(struct platform_device *pdev)
 
 	if (!(readl(rtc->base + FSOC2_RTC_CTRL) & FSOC2_RTC_CTRL_RUNNING))
 		dev_warn(dev, "clock not running, time not valid\n");
+	dev_info(dev, "setting the time %s\n",
+		 allow_write ? "allowed" : "off (allow_write)");
 
 	platform_set_drvdata(pdev, rtc);
 

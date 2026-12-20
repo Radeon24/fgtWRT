@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Adds the sections of /etc/config/fgtwrt for the features of this board
-# and, on boards with a USB management port, the static interface "usb"
-# (usb0, the network function of the port) with its firewall zone and
-# DHCP server, apart from lan. Nothing that already exists is changed.
+# Adds the sections of /etc/config/fgtwrt for the features of this board.
+# Nothing that already exists is changed. The interface of the USB
+# management port is created by the service, in the "network" mode only
+# (/etc/init.d/fgtwrt).
 
 . /lib/functions/fgtwrt.sh
 
@@ -30,30 +30,15 @@ if [ -n "$(jsonfilter -i "$caps" -e '@.usb.gadget.modes[0]')" ]; then
 		uci set fgtwrt.usb=usb
 		uci set fgtwrt.usb.mode=off
 	fi
-	if [ -z "$(uci -q get network.usb)" ]; then
-		uci set network.usb=interface
-		uci set network.usb.proto=static
-		uci set network.usb.device=usb0
-		uci set network.usb.ipaddr=192.168.2.1
-		uci set network.usb.netmask=255.255.255.0
-		uci commit network
-		if [ -z "$(uci -q get dhcp.usb)" ]; then
-			uci set dhcp.usb=dhcp
-			uci set dhcp.usb.interface=usb
-			uci set dhcp.usb.start=100
-			uci set dhcp.usb.limit=50
-			uci set dhcp.usb.leasetime=1h
-			uci commit dhcp
-		fi
-		if [ -z "$(uci -q get firewall.fgtwrt_usb)" ]; then
-			uci set firewall.fgtwrt_usb=zone
-			uci set firewall.fgtwrt_usb.name=usb
-			uci add_list firewall.fgtwrt_usb.network=usb
-			uci set firewall.fgtwrt_usb.input=ACCEPT
-			uci set firewall.fgtwrt_usb.output=ACCEPT
-			uci set firewall.fgtwrt_usb.forward=REJECT
-			uci commit firewall
-		fi
+	# Earlier images created the interface "usb", its DHCP server and
+	# its firewall zone here, whatever the mode: when they are still the
+	# ones created then, hand them over to the service, which removes
+	# them unless the mode is "network".
+	if [ -z "$(uci -q get fgtwrt.usb.managed)" ] &&
+	   [ "$(uci -q get network.usb.device)" = usb0 ] &&
+	   [ "$(uci -q get network.usb.ipaddr)" = 192.168.2.1 ] &&
+	   [ "$(uci -q get firewall.fgtwrt_usb)" = zone ]; then
+		uci set fgtwrt.usb.managed=1
 	fi
 fi
 

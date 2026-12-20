@@ -47,6 +47,15 @@
  *   restarts the SoC by a rising edge of bit 1 of the system manager
  *   register at offset 0x68, as fsoc3-reboot does; the system manager
  *   register at offset 0x64 is read once at probe and never written.
+ *
+ * FortiSOC4 (FortiGate 40F, fortinet,fsoc4-wdt): same block (same offsets
+ * in the board firmware). The system manager of the FortiSOC4 restarts the
+ * SoC through another register (0x140, syscon-reboot): the driver never
+ * looks the system manager up there, so neither 0x64 nor 0x68 is accessed
+ * and restart_handler=1 is ignored; the software restart on expiry is the
+ * one of the machine (syscon-reboot). The input clock is not measured yet:
+ * the device tree gives an upper bound, so that the hardware delay can only
+ * be longer than requested.
  */
 
 #include <linux/bits.h>
@@ -101,6 +110,14 @@ MODULE_PARM_DESC(on_expiry, "On the expiry interrupt: 0 log, 1 restart at once (
 static bool restart_handler;
 module_param(restart_handler, bool, 0444);
 MODULE_PARM_DESC(restart_handler, "Register a restart handler (sysmgr+0x68 bit 1 edge, default: N)");
+
+struct fsoc3_wdt_data {
+	bool no_sysmgr;		/* never look up nor access the system manager */
+};
+
+static const struct fsoc3_wdt_data fsoc4_wdt_data = {
+	.no_sysmgr = true,
+};
 
 struct fsoc3_wdt {
 	struct watchdog_device wdd;
@@ -229,6 +246,9 @@ static const struct watchdog_info fsoc3_wdt_info = {
 static int fsoc3_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct fsoc3_wdt_data *data = of_device_get_match_data(dev);
+	bool no_sysmgr = data && data->no_sysmgr;
+	bool restart = restart_handler && !no_sysmgr;
 	struct fsoc3_wdt *wdt;
 	unsigned int val;
 	int irq, ret;
@@ -245,11 +265,17 @@ static int fsoc3_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(wdt->base))
 		return PTR_ERR(wdt->base);
 
-	wdt->sysmgr = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
-								"fortinet,sysmgr");
-	if (IS_ERR(wdt->sysmgr))
-		return dev_err_probe(dev, PTR_ERR(wdt->sysmgr), "bad system manager\n");
-	if (restart_handler && !wdt->sysmgr)
+	if (no_sysmgr) {
+		if (restart_handler)
+			dev_warn(dev, "restart_handler ignored on this SoC\n");
+	} else {
+		wdt->sysmgr = syscon_regmap_lookup_by_phandle_optional(dev->of_node,
+									"fortinet,sysmgr");
+		if (IS_ERR(wdt->sysmgr))
+			return dev_err_probe(dev, PTR_ERR(wdt->sysmgr),
+					     "bad system manager\n");
+	}
+	if (restart && !wdt->sysmgr)
 		return dev_err_probe(dev, -EINVAL, "restart_handler needs fortinet,sysmgr\n");
 	if (wdt->sysmgr && !regmap_read(wdt->sysmgr, FSOC3_SYSMGR_WDT, &val))
 		dev_info(dev, "sysmgr+0x%02x = 0x%08x\n", FSOC3_SYSMGR_WDT, val);
@@ -262,7 +288,7 @@ static int fsoc3_wdt_probe(struct platform_device *pdev)
 	};
 	if (allow_stop)
 		wdt->ops.stop = fsoc3_wdt_stop;
-	if (restart_handler)
+	if (restart)
 		wdt->ops.restart = fsoc3_wdt_restart;
 
 	wdt->wdd.info = &fsoc3_wdt_info;
@@ -277,7 +303,7 @@ static int fsoc3_wdt_probe(struct platform_device *pdev)
 	watchdog_init_timeout(&wdt->wdd, timeout, dev);
 	watchdog_set_nowayout(&wdt->wdd, nowayout);
 	watchdog_set_drvdata(&wdt->wdd, wdt);
-	if (restart_handler)
+	if (restart)
 		watchdog_set_restart_priority(&wdt->wdd, 128);
 
 	/* The only read of the block at probe. */
@@ -299,11 +325,12 @@ static int fsoc3_wdt_probe(struct platform_device *pdev)
 		 wdt->wdd.max_hw_heartbeat_ms, wdt->wdd.timeout,
 		 watchdog_hw_running(&wdt->wdd) ? "found running" : "stopped",
 		 allow_stop ? ", stoppable" : ", never stopped",
-		 restart_handler ? ", restart handler" : "");
+		 restart ? ", restart handler" : "");
 	return 0;
 }
 
 static const struct of_device_id fsoc3_wdt_of_match[] = {
+	{ .compatible = "fortinet,fsoc4-wdt", .data = &fsoc4_wdt_data },
 	{ .compatible = "fortinet,fsoc3-wdt" },
 	{ }
 };

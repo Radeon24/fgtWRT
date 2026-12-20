@@ -1,0 +1,83 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# fwf40f-wifi-country [-k] <CC>: regulatory country of the radio of the
+# FortiWiFi 40F-3G4G (QCA9984). CC is an ISO 3166-1 alpha-2 code, upper
+# case (US, FR, DE...). Without a country the radio follows the one of
+# its board data (US). Two places are set:
+# - the default wireless configuration of a radio not configured yet
+#   (board data of /etc/board-base.json: the radio may show up after
+#   this runs, its driver binding asynchronously at boot; the file is
+#   built again at each boot after a sysupgrade);
+# - the country of the mac80211 radios of /etc/config/wireless:
+#   without -k, every one (a choice of the operator replaces the
+#   countries present);
+#   with -k (uci-defaults, replayed by a sysupgrade that keeps the
+#   configuration), only the radios without a country when the first
+#   -k call of this boot ran: a country present then belongs to the
+#   operator and is never changed. A radio set by an earlier -k call of
+#   the same boot, or configured since, is set again (the last
+#   uci-defaults wins). The radios with a country are listed in
+#   /var/run/fwf40f-wifi-country/kept by that first call (a directory of
+#   root, mode 0700: not a name in /tmp another account could create
+#   first).
+# Nothing is enabled or disabled here; "wifi reload" applies a change.
+KD=/var/run/fwf40f-wifi-country
+KEPT=$KD/kept
+keep=0
+[ "$1" = -k ] && { keep=1; shift; }
+cc=$1
+case "$cc" in
+[A-Z][A-Z]) ;;
+*) echo "usage: ${0##*/} [-k] <country code, two upper case letters>" >&2; exit 2 ;;
+esac
+[ $# = 1 ] || { echo "usage: ${0##*/} [-k] <country code, two upper case letters>" >&2; exit 2; }
+
+radios() {
+	local s
+	[ -e /etc/config/wireless ] || return 0
+	for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-device$/\1/p"); do
+		[ "$(uci -q get wireless.$s.type)" = mac80211 ] || continue
+		echo "$s"
+	done
+}
+
+if [ $keep = 1 ]; then
+	# first -k call of this boot: the radios that have a country now
+	mkdir -m 0700 "$KD" 2>/dev/null
+	[ -d "$KD" ] && [ ! -L "$KD" ] && [ -O "$KD" ] ||
+		{ echo "${0##*/}: $KD is not a directory of this user" >&2; exit 1; }
+	if [ ! -e "$KEPT" ]; then
+		t=$(mktemp "$KD/kept.XXXXXX") &&
+			for s in $(radios); do
+				[ -z "$(uci -q get wireless.$s.country)" ] || echo "$s"
+			done > "$t" && mv "$t" "$KEPT" ||
+			{ rm -f "$t"; echo "${0##*/}: $KEPT not written" >&2; exit 1; }
+	fi
+else
+	rm -f "$KEPT"
+fi
+
+CFG=/etc/board-base.json
+if [ -s "$CFG" ]; then
+	# wlan.defaults.country, as ucidef_set_country writes it, replaced
+	# in place when present (written again on each call)
+	CC=$cc ucode -e '
+		import { readfile, writefile, rename } from "fs";
+		let f = "/etc/board-base.json", b = json(readfile(f));
+		b.wlan ??= {};
+		b.wlan.defaults ??= {};
+		b.wlan.defaults.country = getenv("CC");
+		writefile(f + ".tmp", sprintf("%.J\n", b)) && rename(f + ".tmp", f) || exit(1);
+	' || { echo "${0##*/}: $CFG not updated" >&2; exit 1; }
+	# the runtime board data (/tmp/sysinfo/board.json) from the base
+	# above and the radios present now
+	[ -f /usr/share/hostap/wifi-detect.uc ] && ucode /usr/share/hostap/wifi-detect.uc
+fi
+
+[ -e /etc/config/wireless ] || exit 0
+for s in $(radios); do
+	[ $keep = 1 ] && grep -qxF "$s" "$KEPT" && continue
+	uci -q set wireless.$s.country="$cc"
+done
+uci -q commit wireless
+exit 0

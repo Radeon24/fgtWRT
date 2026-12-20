@@ -40,6 +40,9 @@ fgt_board() {
 		FGT_SLOT_SIZE=524288
 		FGT_SLOT_IMAGE=1
 		FGT_IMAGE_NAME=FGT100D-OpenWrt
+		# Name of the gzip member of its TFTP image (FORTIGATE_MODEL
+		# in image/fortigate.mk): an image of another model is refused
+		FGT_IMAGE_MEMBER=FG100D
 		# OpenWrt becomes the default slot, rootfs_data persistent
 		# (its place comes from the kernel command line)
 		FGT_SLOT_MAKE_DEFAULT=1
@@ -92,6 +95,6 @@ platform_copy_config() {
 # among the default ones of stage2)
 case "$(board_name)" in
 fortinet,fg100d)
-	RAMFS_COPY_BIN="$RAMFS_COPY_BIN blockdev cmp head readlink sha256sum fgt-sector0"
+	RAMFS_COPY_BIN="$RAMFS_COPY_BIN blockdev cmp head readlink sha256sum mktemp fgt-sector0"
 	;;
 esac

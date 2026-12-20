@@ -1,0 +1,91 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: leave the conntrack of a newer flow alone
+
+A flow torn down stays in the table until the garbage collector removes
+it: the next pass for a software flow, a pass or more after its delete
+work for a flow offloaded to hardware. Its teardown gave IPS_OFFLOAD
+back, so the classic path may set up a new flow for the same conntrack
+meanwhile, accepted when its tuples differ from those of the old one
+(another input interface, as for a direction that was sent through an
+xfrm bundle). The collector then tears the old flow down again at each
+pass while it is expired or stale, clearing IPS_OFFLOAD under the new
+flow, and the hardware delete of the old flow clears IPS_HW_OFFLOAD set
+by the new one: the conntrack loses both flags while the new flow is
+offloaded. Keeping IPS_HW_OFFLOAD until the hardware delete instead
+shows a software flow as offloaded to hardware.
+
+Only the first teardown of a flow clears IPS_OFFLOAD, and it clears
+IPS_HW_OFFLOAD with it; a flow torn down neither sets IPS_HW_OFFLOAD
+(an add completing late) nor clears it (its hardware delete): once set
+again, it is the newer flow's, offloaded to hardware. An add racing
+with the teardown tests the flow again after setting the flag and
+clears it when torn down, unless a newer flow already took the
+conntrack.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -390,9 +390,21 @@
+ 
+ void flow_offload_teardown(struct flow_offload *flow)
+ {
++	/* Only the first teardown gives the conntrack back. A flow torn
++	 * down stays in the table until the garbage collector removes it
++	 * (a pass or more when offloaded to hardware), and the collector
++	 * tears it down again at each pass while it is expired or stale:
++	 * by then the classic path may have set up a new flow for the same
++	 * conntrack, under other tuples, and the offload flags are that
++	 * flow's. IPS_HW_OFFLOAD goes with IPS_OFFLOAD: from now on only a
++	 * new flow offloaded to hardware sets it again.
++	 */
++	if (test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
++		return;
++
+ 	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
+-	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
+-		flow_offload_fixup_ct(flow);
++	clear_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
++	flow_offload_fixup_ct(flow);
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown);
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1094,7 +1094,20 @@
+ 	if (err < 0)
+ 		goto out;
+ 
+-	set_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++	/* A flow torn down meanwhile no longer owns the conntrack. A
++	 * teardown between the test and the set either clears the flag
++	 * after it, or is seen by the second test (its test_and_set_bit
++	 * and the barrier below order both): the flag is then cleared here,
++	 * unless a newer flow took the conntrack already (IPS_OFFLOAD set
++	 * again), whose own teardown clears it.
++	 */
++	if (!test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags)) {
++		set_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++		smp_mb__after_atomic();
++		if (test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags) &&
++		    !test_bit(IPS_OFFLOAD_BIT, &offload->flow->ct->status))
++			clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++	}
+ 
+ out:
+ 	nf_flow_offload_destroy(flow_rule);
+@@ -1102,7 +1115,12 @@
+ 
+ static void flow_offload_work_del(struct flow_offload_work *offload)
+ {
+-	clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
++	/* The teardown of a flow cleared IPS_HW_OFFLOAD already: set
++	 * since, it belongs to a newer flow offloaded to hardware. A flow
++	 * removed without a teardown still owns it.
++	 */
++	if (!test_bit(NF_FLOW_TEARDOWN, &offload->flow->flags))
++		clear_bit(IPS_HW_OFFLOAD_BIT, &offload->flow->ct->status);
+ 	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);

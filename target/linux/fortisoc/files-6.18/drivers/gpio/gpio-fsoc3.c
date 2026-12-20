@@ -25,6 +25,18 @@
  * bicolour LEDs between two lines of this block: both lines must be
  * outputs for either colour to light.
  *
+ * fortinet,fsoc4-gpio: the same block in the NP6XLite of the FortiSOC4
+ * (physical 0xf501f500), read only by default: levels and directions are
+ * read, but no line is driven, made an output or made an input. The lines
+ * keep the setup the boot loader left; set() fails and there is no
+ * direction_output() or direction_input(). The optional property
+ * fortinet,output-lines (bit n for line n) lists the lines that may be
+ * driven (the front panel LEDs of the FortiGate 40F): for those only,
+ * set() writes the output set or clear register, and direction_output()
+ * the direction set register, each only when the line is not already in
+ * the state asked; every other line stays read only. Still no
+ * direction_input(): an input line (the reset button) is taken as it is.
+ *
  * fortinet,fsoc3-sysmgr-gpio: output lines of the system manager
  * (fortinet,fsoc3-sysmgr, through its syscon regmap), bit n of three of
  * its registers for line n:
@@ -65,6 +77,7 @@
 struct fsoc3_gpio {
 	struct gpio_chip gc;
 	void __iomem *base;
+	u32 out_lines;		/* fsoc4: lines that may be driven */
 };
 
 struct fsoc3_sysmgr_gpio {
@@ -115,6 +128,45 @@ static int fsoc3_gpio_direction_input(struct gpio_chip *gc, unsigned int offset)
 	return 0;
 }
 
+static int fsoc4_gpio_set_refused(struct gpio_chip *gc, unsigned int offset,
+				  int value)
+{
+	dev_warn_once(gc->parent, "read-only: line %u not driven\n", offset);
+	return -EPERM;
+}
+
+/*
+ * fsoc4, a line of fortinet,output-lines: output latch set or cleared by
+ * its own register, not written when it already holds the level
+ */
+static int fsoc4_gpio_set_listed(struct gpio_chip *gc, unsigned int offset, int value)
+{
+	struct fsoc3_gpio *g = gpiochip_get_data(gc);
+	bool now;
+
+	if (!(g->out_lines & BIT(offset)))
+		return fsoc4_gpio_set_refused(gc, offset, value);
+	now = readl(g->base + FSOC3_GPIO_OUT) & BIT(offset);
+	if (now != !!value)
+		writel(BIT(offset), g->base + (value ? FSOC3_GPIO_OUT : FSOC3_GPIO_OUT_CLR));
+	return 0;
+}
+
+/* fsoc4, a listed line: level first, then the direction if not an output yet */
+static int fsoc4_gpio_direction_output_listed(struct gpio_chip *gc, unsigned int offset,
+					      int value)
+{
+	struct fsoc3_gpio *g = gpiochip_get_data(gc);
+	int ret;
+
+	ret = fsoc4_gpio_set_listed(gc, offset, value);
+	if (ret)
+		return ret;
+	if (!(readl(g->base + FSOC3_GPIO_OE) & BIT(offset)))
+		writel(BIT(offset), g->base + FSOC3_GPIO_OE);
+	return 0;
+}
+
 /* All 32 lines, reserved ones included (reading never changes them). */
 static void fsoc3_gpio_dbg_show(struct seq_file *s, struct gpio_chip *gc)
 {
@@ -140,7 +192,7 @@ static void fsoc3_gpio_dbg_show(struct seq_file *s, struct gpio_chip *gc)
 	}
 }
 
-static int fsoc3_gpio_probe(struct platform_device *pdev)
+static int fsoc3_gpio_probe_common(struct platform_device *pdev, bool ro)
 {
 	struct device *dev = &pdev->dev;
 	struct fsoc3_gpio *g;
@@ -165,17 +217,42 @@ static int fsoc3_gpio_probe(struct platform_device *pdev)
 	g->gc.ngpio = 32;
 	g->gc.get_direction = fsoc3_gpio_get_direction;
 	g->gc.get = fsoc3_gpio_get;
-	g->gc.set = fsoc3_gpio_set;
-	g->gc.direction_output = fsoc3_gpio_direction_output;
-	g->gc.direction_input = fsoc3_gpio_direction_input;
+	if (ro) {
+		/* absent: no line may be driven */
+		device_property_read_u32(dev, "fortinet,output-lines", &g->out_lines);
+		if (g->out_lines) {
+			g->gc.set = fsoc4_gpio_set_listed;
+			g->gc.direction_output = fsoc4_gpio_direction_output_listed;
+		} else {
+			g->gc.set = fsoc4_gpio_set_refused;
+		}
+	} else {
+		g->gc.set = fsoc3_gpio_set;
+		g->gc.direction_output = fsoc3_gpio_direction_output;
+		g->gc.direction_input = fsoc3_gpio_direction_input;
+	}
 	g->gc.dbg_show = fsoc3_gpio_dbg_show;
 
-	dev_info(dev, "in %#010x out %#010x oe %#010x int_enable %#010x\n",
+	if (ro && g->out_lines)
+		dev_info(dev, "lines %#010x may be driven, the others read only\n",
+			 g->out_lines);
+	dev_info(dev, "%sin %#010x out %#010x oe %#010x int_enable %#010x\n",
+		 ro && !g->out_lines ? "read-only: " : "",
 		 readl(g->base + FSOC3_GPIO_IN), readl(g->base + FSOC3_GPIO_OUT),
 		 readl(g->base + FSOC3_GPIO_OE),
 		 readl(g->base + FSOC3_GPIO_INT_ENABLE));
 
 	return devm_gpiochip_add_data(dev, &g->gc, g);
+}
+
+static int fsoc3_gpio_probe(struct platform_device *pdev)
+{
+	return fsoc3_gpio_probe_common(pdev, false);
+}
+
+static int fsoc4_gpio_probe(struct platform_device *pdev)
+{
+	return fsoc3_gpio_probe_common(pdev, true);
 }
 
 static int fsoc3_sysmgr_gpio_get_direction(struct gpio_chip *gc, unsigned int offset)
@@ -256,6 +333,7 @@ static int fsoc3_sysmgr_gpio_probe(struct platform_device *pdev)
 static const struct of_device_id fsoc3_gpio_of_match[] = {
 	{ .compatible = "fortinet,fsoc3-gpio", .data = fsoc3_gpio_probe },
 	{ .compatible = "fortinet,fsoc3-sysmgr-gpio", .data = fsoc3_sysmgr_gpio_probe },
+	{ .compatible = "fortinet,fsoc4-gpio", .data = fsoc4_gpio_probe },
 	{ }
 };
 

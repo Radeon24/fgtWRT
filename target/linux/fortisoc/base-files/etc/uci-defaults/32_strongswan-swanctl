@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# strongSwan: one IKE daemon only. When both the swanctl (vici) and the
+# ipsec (starter, ipsec.conf) services are installed, both start a
+# charon at boot and the second one fails and is respawned in a loop;
+# swanctl is kept, the starter is disabled (enable it back, and disable
+# swanctl, to use ipsec.conf instead).
+[ -x /etc/init.d/swanctl ] && [ -x /etc/init.d/ipsec ] || exit 0
+/etc/init.d/ipsec disable
+/etc/init.d/swanctl enable
+exit 0

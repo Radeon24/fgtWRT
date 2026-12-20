@@ -1,0 +1,39 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] spi: hook up the Fortinet FortiSOC4 boot flash driver
+
+Build fsoc4-boot-spi (SPI_FSOC4_BOOT), the read-only controller of the
+boot flash of the FortiGate 40F.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -446,6 +446,18 @@
+ 
+ 	  If unsure, say N.
+ 
++config SPI_FSOC4_BOOT
++	bool "Fortinet FortiSOC4 boot flash controller (read-only)"
++	depends on ARCH_FSOC4 || COMPILE_TEST
++	depends on SPI_MEM && OF
++	help
++	  Read access to the SPI NOR flash that holds the boot loader of the
++	  Fortinet FortiGate 40F, behind the command port of its FortiSOC4.
++	  Only read commands reach the flash: it cannot be written or erased
++	  through this driver, its status register included.
++
++	  If unsure, say N.
++
+ config SPI_FSI
+ 	tristate "FSI SPI driver"
+ 	depends on FSI
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -59,6 +59,7 @@
+ obj-$(CONFIG_SPI_FALCON)		+= spi-falcon.o
+ obj-$(CONFIG_SPI_FSI)			+= spi-fsi.o
+ obj-$(CONFIG_SPI_FSOC2_SSP)		+= spi-fsoc2-ssp.o
++obj-$(CONFIG_SPI_FSOC4_BOOT)		+= spi-fsoc4-boot.o
+ obj-$(CONFIG_SPI_FSL_CPM)		+= spi-fsl-cpm.o
+ obj-$(CONFIG_SPI_FSL_DSPI)		+= spi-fsl-dspi.o
+ obj-$(CONFIG_SPI_FSL_LIB)		+= spi-fsl-lib.o

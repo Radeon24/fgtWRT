@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Fortinet FortiSOC4
+ *
+ * Eight Cortex-A53 cores in two groups of four, a GIC-400, a CCI-500, an
+ * MMU-500 and the peripherals shared with the FortiSOC3: Emma Mobile
+ * compatible UARTs and an eMMC controller of the same family.
+ *
+ * Only what a first boot from RAM needs is described. This file has the
+ * first group only, common to every board (reg 0 to 3, as in the stock
+ * device tree; the 40F family uses only these four); a board with eight
+ * cores adds the second group in its own device tree. The secondary cores
+ * sit in reset and are released through the system manager (ARCH_FSOC4
+ * in the spin-table code). Left out for now:
+ * - the MMU-500 and the CCI-500 (the eMMC runs in PIO, the xHCI is left
+ *   non-coherent as in the stock device tree);
+ * - PCIe, SATA, the network processor.
+ * The I2C controllers, the watchdog and the xHCI glue are described but
+ * disabled; the board enables them.
+ */
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "fortinet,fsoc4";
+	interrupt-parent = <&gic>;
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x20000000>;
+			next-level-cache = <&l2>;
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <1>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x20000000>;
+			next-level-cache = <&l2>;
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <2>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x20000000>;
+			next-level-cache = <&l2>;
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <3>;
+			enable-method = "spin-table";
+			cpu-release-addr = <0x0 0x20000000>;
+			next-level-cache = <&l2>;
+		};
+
+		/*
+		 * Level 2 cache of the first group, shared by its four cores (its
+		 * level, type and sharing only: the sizes are not known yet,
+		 * no size property). The level 1 caches are those the cores
+		 * report.
+		 */
+		l2: l2-cache {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-unified;
+		};
+	};
+
+	/*
+	 * The release address all four nodes share, as in the device tree of
+	 * the stock firmware: kept out of the page allocator, the kernel
+	 * writes the entry point there before releasing a core.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		spin-table@20000000 {
+			reg = <0x0 0x20000000 0x0 0x1000>;
+		};
+	};
+
+	/*
+	 * Performance monitor of the cores: one level interrupt per core,
+	 * SPI 168 to 171 in core order.
+	 */
+	pmu {
+		compatible = "arm,cortex-a53-pmu";
+		interrupts = <GIC_SPI 168 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 169 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 170 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 171 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-affinity = <&cpu0>, <&cpu1>, <&cpu2>, <&cpu3>;
+	};
+
+	/*
+	 * Peripheral clock of the stock device tree ("arm_timer_clk", given
+	 * to the I2C controllers and to the xHCI), not the counter (50 MHz).
+	 */
+	periph_clk: clock-periph {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <504000000>;
+	};
+
+	uart_clk: clock-uart {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <48000000>;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_LOW)>;
+	};
+
+	/* Any write of this value to the reset register restarts the SoC. */
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&sysmgr>;
+		offset = <0x140>;
+		mask = <0xffffffff>;
+		value = <0x7fffffff>;
+	};
+
+	/*
+	 * Internal temperature sensor, in the window of the system manager
+	 * (fsoc4-thermal: +0x398 to +0x3d8, no range of its own), loaded at
+	 * boot. No thermal zone yet: its scale is checked on the 40F, its trip
+	 * points are not (a critical trip on a wrong reading would power the
+	 * board off).
+	 */
+	soc_thermal: thermal-sensor {
+		compatible = "fortinet,fsoc4-thermal";
+		fortinet,sysmgr = <&sysmgr>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	/*
+	 * xHCI glue: enables the controller through the system manager, then
+	 * creates it (xhci-fsoc4). No dma-coherent, as in the stock device
+	 * tree.
+	 */
+	usb_glue: usb-glue {
+		compatible = "fortinet,fsoc4-usb";
+		fortinet,sysmgr = <&sysmgr>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "disabled";
+
+		usb@f3008000 {
+			compatible = "generic-xhci";
+			reg = <0x0 0xf3008000 0x0 0x8000>;
+			interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gic: interrupt-controller@f3149000 {
+			compatible = "arm,gic-400";
+			reg = <0x0 0xf3149000 0x0 0x1000>,
+			      <0x0 0xf314a000 0x0 0x2000>,
+			      <0x0 0xf314c000 0x0 0x1000>,
+			      <0x0 0xf314e000 0x0 0x2000>;
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			interrupts = <GIC_PPI 9 (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_LEVEL_HIGH)>;
+		};
+
+		uart0: serial@fb000000 {
+			compatible = "renesas,em-uart";
+			reg = <0x0 0xfb000000 0x0 0x1000>;
+			interrupts = <GIC_SPI 10 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&uart_clk>;
+			clock-names = "sclk";
+		};
+
+		/*
+		 * The two I2C controllers, left disabled here: the second bus
+		 * carries the battery-backed PCF8563 footprint of the board.
+		 * Standard mode, SCL widths derived from the input clock by
+		 * the driver.
+		 */
+		i2c0: i2c@fb004000 {
+			compatible = "fortinet,fsoc4-i2c", "fortinet,fsoc3-i2c";
+			reg = <0x0 0xfb004000 0x0 0x1000>;
+			clocks = <&periph_clk>;
+			clock-frequency = <100000>;
+			interrupts = <GIC_SPI 7 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 6 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "transfer", "stop";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@fb005000 {
+			compatible = "fortinet,fsoc4-i2c", "fortinet,fsoc3-i2c";
+			reg = <0x0 0xfb005000 0x0 0x1000>;
+			clocks = <&periph_clk>;
+			clock-frequency = <100000>;
+			interrupts = <GIC_SPI 9 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 8 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "transfer", "stop";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		uart1: serial@fb001000 {
+			compatible = "renesas,em-uart";
+			reg = <0x0 0xfb001000 0x0 0x1000>;
+			interrupts = <GIC_SPI 11 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&uart_clk>;
+			clock-names = "sclk";
+			status = "disabled";
+		};
+
+		/*
+		 * Command port of the SPI NOR flash of the boot loader, read
+		 * only through it (fsoc4-boot-spi): the registers of the port
+		 * up to its status register.
+		 */
+		boot_spi: spi@fd300000 {
+			compatible = "fortinet,fsoc4-boot-spi";
+			reg = <0x0 0xfd300000 0x0 0x1c>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * Internal RTC, kept on battery: read; the time is set only
+		 * on request (hwclock -w) and once rtc_fsoc3.allow_write is
+		 * set (off in the driver, on in the kernel command line of
+		 * the fsoc4 images), never at probe.
+		 */
+		rtc@fc700000 {
+			compatible = "fortinet,fsoc4-rtc", "fortinet,fsoc3-rtc";
+			reg = <0x0 0xfc700000 0x0 0x100>;
+		};
+
+		/*
+		 * GPIO block of the NP6XLite, registered read only: no line
+		 * is driven, made an output or an input, no hog.
+		 */
+		gpio0: gpio@f501f500 {
+			compatible = "fortinet,fsoc4-gpio";
+			reg = <0x0 0xf501f500 0x0 0x100>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			ngpios = <32>;
+		};
+
+		/*
+		 * Watchdog block of the FortiSOC3, fed at 48 MHz as on the
+		 * FortiSOC3: measured on a 40F from two LOAD values read back
+		 * against their expiry times (48.000 MHz; three expiries
+		 * within 0.07 %). Never armed at probe; the restart stays the
+		 * one of syscon-reboot.
+		 */
+		wdt: watchdog@fbe02000 {
+			compatible = "fortinet,fsoc4-wdt";
+			reg = <0x0 0xfbe02000 0x0 0x100>;
+			interrupts = <GIC_SPI 5 IRQ_TYPE_EDGE_RISING>;
+			clock-frequency = <48000000>;
+			status = "disabled";
+		};
+
+		sysmgr: system-controller@fc000000 {
+			compatible = "fortinet,fsoc4-sysmgr", "syscon";
+			reg = <0x0 0xfc000000 0x0 0x1000>;
+		};
+	};
+};

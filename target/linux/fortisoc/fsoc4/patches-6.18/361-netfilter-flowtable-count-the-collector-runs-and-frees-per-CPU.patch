@@ -1,0 +1,103 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: count the collector runs and frees per CPU
+
+The garbage collector of a flow table requeues itself on
+system_power_efficient_wq, a per-CPU queue unless the workqueue
+power_efficient mode is on: it then stays on the CPU where the table
+was set up, and so do the RCU callbacks of the flows it frees. When that
+CPU also polls a receive ring, the callbacks delay the polling.
+
+Two per-CPU counters, runs of the collector and flows freed (each one an
+RCU callback queued on that CPU), shown in debugfs nf_flowtable/gc_cpu
+one line per CPU, tell where this load lands without tracing. Counters
+only grow; read them by difference.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -5,6 +5,9 @@
+ #include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
+ #include <linux/netdevice.h>
++#include <linux/debugfs.h>
++#include <linux/percpu.h>
++#include <linux/seq_file.h>
+ #include <net/ip.h>
+ #include <net/ip6_route.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -16,6 +19,18 @@
+ static DEFINE_MUTEX(flowtable_lock);
+ static LIST_HEAD(flowtables);
+ 
++/* Per CPU: runs of the garbage collector, and flows freed, each freeing
++ * queuing an RCU callback on the CPU it runs on. Shows which CPUs carry
++ * the collector and the RCU callbacks of the flows it frees; read in
++ * debugfs nf_flowtable/gc_cpu, counters only grow.
++ */
++struct nf_flow_gc_cpu {
++	unsigned long runs;
++	unsigned long freed;
++};
++static DEFINE_PER_CPU(struct nf_flow_gc_cpu, nf_flow_gc_pcpu);
++static struct dentry *nf_flow_gc_dir;
++
+ static void
+ flow_offload_fill_dir(struct flow_offload *flow,
+ 		      enum flow_offload_tuple_dir dir)
+@@ -266,6 +281,7 @@
+ 	default:
+ 		break;
+ 	}
++	this_cpu_inc(nf_flow_gc_pcpu.freed);
+ 	call_rcu(&flow->rcu_head, flow_offload_free_rcu);
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_free);
+@@ -650,6 +666,7 @@
+ 	struct nf_flowtable *flow_table;
+ 
+ 	flow_table = container_of(work, struct nf_flowtable, gc_work.work);
++	this_cpu_inc(nf_flow_gc_pcpu.runs);
+ 	nf_flow_table_gc_run(flow_table);
+ 	queue_delayed_work(system_power_efficient_wq, &flow_table->gc_work, HZ);
+ }
+@@ -882,6 +899,20 @@
+ 	.notifier_call	= nf_flow_table_netdev_event,
+ };
+ 
++static int nf_flow_gc_cpu_show(struct seq_file *m, void *v)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct nf_flow_gc_cpu *c = per_cpu_ptr(&nf_flow_gc_pcpu, cpu);
++
++		seq_printf(m, "cpu %d runs %lu freed %lu\n", cpu,
++			   READ_ONCE(c->runs), READ_ONCE(c->freed));
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(nf_flow_gc_cpu);
++
+ static int __init nf_flow_table_module_init(void)
+ {
+ 	int ret;
+@@ -902,6 +933,9 @@
+ 	if (ret)
+ 		goto out_bpf;
+ 
++	nf_flow_gc_dir = debugfs_create_dir("nf_flowtable", NULL);
++	debugfs_create_file("gc_cpu", 0400, nf_flow_gc_dir, NULL,
++			    &nf_flow_gc_cpu_fops);
+ 	return 0;
+ 
+ out_bpf:
+@@ -913,6 +947,7 @@
+ 
+ static void __exit nf_flow_table_module_exit(void)
+ {
++	debugfs_remove_recursive(nf_flow_gc_dir);
+ 	unregister_netdevice_notifier(&flow_offload_netdev_notifier);
+ 	rcu_barrier();
+ 	nf_flow_table_offload_exit();

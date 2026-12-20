@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiWiFi 40F-3G4G: the EM7565 answers "Failed to connect to service"
+# to the first QMI requests until the client IDs are released by a CTL
+# sync. Done once the control device appears, before 00_wwan.sh makes
+# the interface available to netifd (qmi.sh only syncs later).
+[ "$ACTION" = add ] || exit 0
+[ "${DEVNAME/[0-9]/}" = cdc-wdm ] || exit 0
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+fortinet,fgt40f-3g4g|fortinet,fwf40f-3g4g) ;;
+*) exit 0 ;;
+esac
+[ -x /sbin/uqmi ] || exit 0
+/sbin/uqmi -d "/dev/$DEVNAME" -t 3000 --sync > /dev/null 2>&1
+exit 0

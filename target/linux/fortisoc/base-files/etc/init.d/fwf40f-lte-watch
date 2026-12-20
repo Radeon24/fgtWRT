@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# FortiWiFi 40F-3G4G: watch of the LTE data session of the wwan interface
+# (/usr/sbin/fwf40f-lte-watch): ifup wwan when netifd keeps it up while
+# the modem dropped its session. Off with uci network.wwan.watchdog=0
+# (read at each step; a reload restarts the loop). Reads and ifup only,
+# nothing written to the modem.
+
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	[ -w /sys/class/gpio/lte-power/value ] || return 0
+	[ -n "$(uci -q get network.wwan)" ] || return 0
+	[ "$(uci -q get network.wwan.watchdog)" != 0 ] || return 0
+	procd_open_instance
+	procd_set_param command /usr/sbin/fwf40f-lte-watch
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger network
+}

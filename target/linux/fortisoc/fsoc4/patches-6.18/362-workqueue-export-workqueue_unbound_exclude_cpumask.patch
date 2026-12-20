@@ -1,0 +1,30 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] workqueue: export workqueue_unbound_exclude_cpumask
+
+A network driver that polls its host receive ring from a timer pinned
+to one CPU wants that CPU kept free of unbound work: the flow table
+garbage collector, queued on an unbound workqueue, frees thousands of
+flows per second under a high connection rate and their RCU callbacks
+run where it ran. When it lands on the polling CPU the ring fills and
+the connection rate drops.
+
+The isolation interface used by cpuset does exactly that: it removes
+CPUs from the requested unbound cpumask, keeps the request (sysfs
+cpumask_requested) and shows the excluded CPUs (cpumask_isolated). An
+administrator writing workqueue/cpumask still overrides it. Export it
+so that such a driver, built as a module, can exclude its CPU and give
+it back.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -7048,6 +7048,7 @@ int workqueue_unbound_exclude_cpumask(cp
+ 	free_cpumask_var(cpumask);
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(workqueue_unbound_exclude_cpumask);
+ 
+ static int parse_affn_scope(const char *val)
+ {

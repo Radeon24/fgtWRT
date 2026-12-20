@@ -1,0 +1,35 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] devmem: optional read only build
+
+Add FEATURE_DEVMEM_READ_ONLY: devmem refuses a VALUE argument, so
+/dev/mem is never opened for writing.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/miscutils/devmem.c
++++ b/miscutils/devmem.c
+@@ -9,6 +9,14 @@
+ //config:	help
+ //config:	devmem is a small program that reads and writes from physical
+ //config:	memory using /dev/mem.
++//config:
++//config:config FEATURE_DEVMEM_READ_ONLY
++//config:	bool "Read only: refuse a value to write"
++//config:	default n
++//config:	depends on DEVMEM
++//config:	help
++//config:	devmem only reads: a VALUE argument is refused and /dev/mem
++//config:	is never opened for writing.
+ 
+ //applet:IF_DEVMEM(APPLET(devmem, BB_DIR_SBIN, BB_SUID_DROP))
+ 
+@@ -70,6 +78,9 @@
+ 	if (errno)
+ 		bb_show_usage(); /* one of bb_strtouXX failed */
+ 
++	if (ENABLE_FEATURE_DEVMEM_READ_ONLY && argv[3])
++		bb_simple_error_msg_and_die("read only: VALUE refused");
++
+ 	fd = xopen("/dev/mem", argv[3] ? (O_RDWR | O_SYNC) : (O_RDONLY | O_SYNC));
+ 	mapped_size = page_size = bb_getpagesize();
+ 	offset_in_page = (unsigned)target & (page_size - 1);

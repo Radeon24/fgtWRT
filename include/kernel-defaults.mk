@@ -9,7 +9,7 @@ endif
 
 INITRAMFS_EXTRA_FILES ?= $(GENERIC_PLATFORM_DIR)/image/initramfs-base-files.txt
 
-INITRAMFS_INIT_FILE := $(GENERIC_PLATFORM_DIR)/other-files/init
+INITRAMFS_INIT_FILE ?= $(GENERIC_PLATFORM_DIR)/other-files/init
 
 export HOST_EXTRACFLAGS=-I$(STAGING_DIR_HOST)/include
 

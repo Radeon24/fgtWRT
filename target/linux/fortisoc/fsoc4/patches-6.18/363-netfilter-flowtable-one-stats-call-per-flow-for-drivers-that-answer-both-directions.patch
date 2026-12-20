@@ -1,0 +1,145 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: one stats call per flow for drivers that answer both directions
+
+The garbage collector reads the counters of each flow in hardware once a
+second for nine tenths of its timeout, one FLOW_CLS_STATS call per
+direction. A driver whose entries are looked up by cookie pays a lookup
+and a lock per call; with a few hundred thousand idle flows waiting for
+their timeout, these calls alone keep a CPU busy.
+
+A block callback may now set stats_both in its flow_block_cb: the call of
+the original direction of a flow is then answered for both directions,
+the reply one in stats_reply of the flow_cls_offload, and no call of the
+reply direction is made to that callback. Its counters go to the reply
+direction of the conntrack and its last use moves the timeout, as the
+reply call would have. Callbacks that do not set it are called for each
+direction, as before, in the same flow table. FLOW_BLOCK_CB_STATS_BOTH
+tells a driver built for several kernels that the fields exist.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -628,8 +628,16 @@
+ 	void			(*release)(void *cb_priv);
+ 	struct flow_block_indr	indr;
+ 	unsigned int		refcnt;
++	/* flow table counters: the FLOW_CLS_STATS call of the original
++	 * direction of a flow answered for both directions, the reply one
++	 * in stats_reply; no call of the reply direction is made to it
++	 */
++	bool			stats_both;
+ };
+ 
++/* drivers built for several kernels: stats_both and stats_reply exist */
++#define FLOW_BLOCK_CB_STATS_BOTH
++
+ struct flow_block_cb *flow_block_cb_alloc(flow_setup_cb_t *cb,
+ 					  void *cb_ident, void *cb_priv,
+ 					  void (*release)(void *cb_priv));
+@@ -700,6 +708,7 @@
+ 	unsigned long cookie;
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
++	struct flow_stats stats_reply;	/* (flow_block_cb stats_both) */
+ 	u32 classid;
+ };
+ 
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1061,6 +1061,7 @@
+ 				 enum flow_offload_tuple_dir dir,
+ 				 int priority, int cmd,
+ 				 struct flow_stats *stats,
++				 struct flow_stats *stats_reply,
+ 				 struct list_head *block_cb_list)
+ {
+ 	struct flow_cls_offload cls_flow = {};
+@@ -1076,6 +1077,10 @@
+ 
+ 	down_read(&flowtable->flow_block_lock);
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
++		/* answered with the original direction */
++		if (cmd == FLOW_CLS_STATS && block_cb->stats_both &&
++		    dir == FLOW_OFFLOAD_DIR_REPLY)
++			continue;
+ 		err = block_cb->cb(TC_SETUP_CLSFLOWER, &cls_flow,
+ 				   block_cb->cb_priv);
+ 		if (err < 0)
+@@ -1085,8 +1090,12 @@
+ 	}
+ 	up_read(&flowtable->flow_block_lock);
+ 
+-	if (cmd == FLOW_CLS_STATS)
++	if (cmd == FLOW_CLS_STATS) {
+ 		memcpy(stats, &cls_flow.stats, sizeof(*stats));
++		if (stats_reply)
++			memcpy(stats_reply, &cls_flow.stats_reply,
++			       sizeof(*stats_reply));
++	}
+ 
+ 	return i;
+ }
+@@ -1098,7 +1107,7 @@
+ 	return nf_flow_offload_tuple(offload->flowtable, offload->flow,
+ 				     flow_rule, dir,
+ 				     offload->flowtable->priority,
+-				     FLOW_CLS_REPLACE, NULL,
++				     FLOW_CLS_REPLACE, NULL, NULL,
+ 				     &offload->flowtable->flow_block.cb_list);
+ }
+ 
+@@ -1107,7 +1116,7 @@
+ {
+ 	nf_flow_offload_tuple(offload->flowtable, offload->flow, NULL, dir,
+ 			      offload->flowtable->priority,
+-			      FLOW_CLS_DESTROY, NULL,
++			      FLOW_CLS_DESTROY, NULL, NULL,
+ 			      &offload->flowtable->flow_block.cb_list);
+ }
+ 
+@@ -1181,23 +1190,37 @@
+ 
+ static void flow_offload_tuple_stats(struct flow_offload_work *offload,
+ 				     enum flow_offload_tuple_dir dir,
+-				     struct flow_stats *stats)
++				     struct flow_stats *stats,
++				     struct flow_stats *stats_reply)
+ {
+ 	nf_flow_offload_tuple(offload->flowtable, offload->flow, NULL, dir,
+ 			      offload->flowtable->priority,
+-			      FLOW_CLS_STATS, stats,
++			      FLOW_CLS_STATS, stats, stats_reply,
+ 			      &offload->flowtable->flow_block.cb_list);
+ }
+ 
++/*
++ * The counters of both directions. A callback that answers both with the
++ * original direction (stats_both) gives the reply direction in
++ * stats_reply and is left out of the call of the reply direction: one
++ * call per flow instead of two. The others are called for each
++ * direction, as before.
++ */
+ static void flow_offload_work_stats(struct flow_offload_work *offload)
+ {
+-	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {};
++	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {}, both = {};
+ 	u64 lastused;
+ 
+-	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0]);
+-	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
++	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0],
++				 &both);
++	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags)) {
+ 		flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_REPLY,
+-					 &stats[1]);
++					 &stats[1], NULL);
++		stats[1].pkts += both.pkts;
++		stats[1].bytes += both.bytes;
++		stats[1].lastused = max_t(u64, stats[1].lastused,
++					  both.lastused);
++	}
+ 
+ 	lastused = max_t(u64, stats[0].lastused, stats[1].lastused);
+ 	offload->flow->timeout = max_t(u64, offload->flow->timeout,

@@ -1,0 +1,18 @@
+{
+	"section": "i2c",
+	"title": "I2C buses",
+	"module": "i2c_fsoc3",
+	"kmod": null,
+	"params": [
+		{
+			"name": "allow_write",
+			"type": "bool",
+			"default": 0,
+			"apply": "cmdline",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Allow writes to I2C devices; built into the kernel, kernel command line only"
+		}
+	]
+}

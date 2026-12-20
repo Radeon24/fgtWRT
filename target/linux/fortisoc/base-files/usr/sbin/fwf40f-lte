@@ -1,0 +1,60 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# LTE modem of the 40F-3G4G boards (EM7565 on USB), through the lines
+# the device tree exports (fortinet-fwf40f-3g4g.dts, fortinet-fgt40f-3g4g.dts):
+#   lte-power     13, high = powered
+#   lte-reset     22, high = held in reset
+#   lte-wdisable  23, high = radio disabled (W_DISABLE# through an
+#                 inverter: the modem stays in low power mode)
+# The modem is off, held in reset and its radio disabled at boot;
+# /etc/init.d/fwf40f-lte turns it on when the wwan interface comes up at
+# boot.
+#   fwf40f-lte on       power, release the reset, then enable the radio
+#   fwf40f-lte off      disable the radio, hold in reset, cut the power
+#   fwf40f-lte restart  3 s reset pulse, power and radio line kept
+#   fwf40f-lte status   levels of the three lines
+
+G=/sys/class/gpio
+
+line() {
+	[ -w "$G/$1/value" ] || {
+		echo "fwf40f-lte: $G/$1 missing (no LTE modem on this board?)" >&2
+		exit 1
+	}
+	[ -n "$2" ] && echo "$2" > "$G/$1/value"
+	cat "$G/$1/value"
+}
+
+state() {
+	echo "power $(line lte-power) reset $(line lte-reset) wdisable $(line lte-wdisable)"
+}
+
+case "$1" in
+on)
+	line lte-wdisable > /dev/null
+	line lte-power 1 > /dev/null
+	sleep 1
+	line lte-reset 0 > /dev/null
+	line lte-wdisable 0 > /dev/null
+	;;
+off)
+	line lte-wdisable 1 > /dev/null
+	line lte-reset 1 > /dev/null
+	line lte-power 0 > /dev/null
+	;;
+restart)
+	line lte-reset 1 > /dev/null
+	sleep 3
+	line lte-reset 0 > /dev/null
+	;;
+status)
+	state
+	exit 0
+	;;
+*)
+	echo "usage: fwf40f-lte on|off|restart|status" >&2
+	exit 2
+	;;
+esac
+state

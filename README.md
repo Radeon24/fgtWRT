@@ -49,6 +49,7 @@ It adds a `fortisoc` target[^fortisoc-name] to OpenWrt for the Fortinet **FortiS
 | SoC1 (FS1) | Faraday FA626TE (ARMv5) | 525 MHz (60C) | NPLite | VPN_LITE |
 | SoC2 | Faraday FA726TE (ARMv5TE) | 800 MHz (60D), 900 MHz (90D) | NP4Lite | on-chip VPN engine |
 | SoC3 | 4 × ARM Cortex-A9 (VFPv3-D16, no NEON) | 1008 MHz (60E) | NP6Lite | on-chip engine (no driver) |
+| SoC4 | 8 × ARM Cortex-A53 (arm64); 4 usable on the 40F family | 1200 MHz (40F family, measured) | NP6XLite | CP9XLite (no driver) |
 
 The CPU clock depends on the model: the 60D and the 90D share the same SoC2 but run at different clocks.
 
@@ -57,7 +58,7 @@ the `fortigate` subtarget of OpenWrt's `x86` target, and the hardware it puts to
 BCM53314 switch** (bridging, address table, VLANs, link aggregation, QoS and more, see the
 [FortiGate 100D section](#devices)), through a DSA driver, `bcm5331x-dsa`.
 
-[^fortisoc-name]: The target name `fortisoc` and its subtargets (`fsoc1`, `fsoc2`, `fsoc3`) are historical,
+[^fortisoc-name]: The target name `fortisoc` and its subtargets (`fsoc1`, `fsoc2`, `fsoc3`, `fsoc4`) are historical,
     taken from the marking of the Fortinet ASICs; they have no connection with the Fortinet product currently
     sold under the FortiSOC name.
 
@@ -67,7 +68,7 @@ BCM53314 switch** (bridging, address table, VLANs, link aggregation, QoS and mor
    so you can try OpenWrt without touching the appliance.
 2. From that RAM system, **`sysupgrade` installs the same image** into a firmware slot of the internal boot
    disk. The target slot becomes the default one and the rest of the slot is kept as persistent storage
-   (overlay), on the 60D, the 90D and the 60E alike.
+   (overlay), on the 60D, the 90D, the 60E, the 40F family and the 80F alike.
 3. The stock firmware stays in its other slot. The boot loader menu (**[B]**) switches between slots at any
    time, so you can always go back to it.
 
@@ -84,14 +85,19 @@ a few listed bytes of the boot sector, which the installer opens for the duratio
 | FortiGate 60E | SoC3 | 1008 MHz | NP6Lite | on-chip engine (no driver) | BCM53128 | ✅ **Available** |
 | FortiGate 60C | SoC1 (FS1) | 525 MHz | NPLite | VPN_LITE | Marvell 88E6161 | 📋 **Planned** |
 | FortiGate 100D | x86 PC (no Fortinet SoC) | 1.8 GHz | none | CP8 (no driver) | BCM53314 | 🧪 **Preview** |
+| FortiGate/FortiWiFi 40F family (40F, 40F-3G4G, FWF-40F, FWF-40F-3G4G) | SoC4 (4 of its 8 cores usable) | 1200 MHz | NP6XLite | CP9XLite (no driver) | none (ports on the NP) | 🧪 **Preview** |
+| FortiGate 80F | SoC4 (8 cores) | 1200 MHz (SoC4) | NP6XLite | CP9XLite (no driver) | none (ports on the NP, 2 SFP cages) | 🧪 **Preview** |
 
 - **Available**: image built from this repository, installable with persistent storage (60D, 90D, 60E).
   The published 60E image is built from revision `r0+37780-0b2480e6ba2` (commit `0b2480e6ba2`); the
   published 60D and 90D images from revision `r37432-59b1585d5e1` (commit `59b1585d5e1`). Read
   [Known limitations](#known-limitations) before building a 60D or 90D image from a later revision.
-- **Preview** (100D): image built from this repository, installable with persistent storage and validated on
-  one unit; no published revision yet, so no pinned revision to build from (see
-  [Getting started](#getting-started)).
+- **Preview** (100D, 40F family, 80F): image built from this repository, installable with persistent
+  storage; no pinned revision, build from the head of the `fgtwrt` branch (see
+  [Getting started](#getting-started)). Within the 40F family, only the **FortiGate 40F** and the
+  **FortiWiFi 40F-3G4G** have been validated on hardware; the FortiGate 40F-3G4G and the FortiWiFi 40F
+  are built, not tested on hardware. The FortiGate 80F image is regenerated from the current code and has
+  not been re-tested on hardware with this build; it was validated on hardware with an earlier revision.
 - **Planned**: no OpenWrt profile in the tree yet.
 
 ## Hardware acceleration
@@ -107,6 +113,10 @@ describe the kernel drivers only: the 60C has no OpenWrt image yet (see [Support
 
 Hardware flow offload uses the standard OpenWrt setting: *Network → Firewall → General Settings →
 Routing/NAT Offloading → Hardware flow offloading* (`flow_offloading_hw` in `/etc/config/firewall`).
+In the published SoC4 images (40F family and 80F), both software and hardware flow offloading are
+**enabled by default** (`flow_offloading=1`, `flow_offloading_hw=1` in the firewall defaults), so the
+setting shows as *Hardware flow offloading* in the Firewall page of LuCI; change it there like on any
+OpenWrt.
 
 ### Network processors
 
@@ -142,6 +152,45 @@ NPLite and NP4Lite share one driver, but they are different chips:
 the NP4Lite adds inline IPsec and switch-port offload. The IPsec limitations are listed in
 [Known limitations](#known-limitations).
 
+**FortiGate/FortiWiFi 40F family and FortiGate 80F (NP6XLite).** The columns above do not cover the NP6XLite
+of the SoC4 models, which has its own driver, `fortinet-np6xlite`: IPv4 and IPv6 flows of the nftables flow
+table (routed, SNAT, DNAT, port translation, 802.1Q VLAN uppers) are offloaded to its session engine, at
+line rate on our units (941 Mbit/s, CPU about 5 %); per-flow byte and packet counters are read back.
+Inline IPsec (ESP) offload is implemented in **both directions** and measured on this release, with
+hardware flow offloading on: **902/903 Mbit/s** with AES-128-CBC + HMAC-SHA1-96, **900/900 Mbit/s** with
+AES-256-CBC + HMAC-SHA256-128, **905/905 Mbit/s** with AES-GCM, **307/302 Mbit/s** with 3DES (three keys), limited by the test host.
+Eleven algorithm combinations are offloaded by default: AES-128/192/256-CBC + HMAC-SHA1-96,
+AES-128-CBC + HMAC-SHA256-128, AES-256-CBC + HMAC-SHA256-128, AES-128-CBC + HMAC-MD5-96, AES-GCM-128,
+AES-GCM-256, DES-CBC + HMAC-SHA1-96, 3DES-CBC (three keys) + HMAC-SHA1-96, and AES-128-CBC with null
+integrity (**default `ipsec_algos=0x3f`**, a parameter of the `fortinet-np6xlite` module; `0` disables
+inline IPsec offload entirely). AES-CTR (rfc3686) and HMAC-SHA-256-96 are **refused** by the NP: the SA stays in
+software crypto. Warning: with packet offload, a refused SA is **not installed at all** and the kernel
+**does not fall back to software** — the traffic is lost. Use only the offloaded algorithms listed above
+with `hw_offload = packet`, or `hw_offload = no` for a refused algorithm (AES-CTR, HMAC-SHA-256-96);
+never use `hw_offload = auto`: the SA falls back to software but the outbound policy stays in packet mode,
+so all outbound traffic is lost. Flows that an IPsec policy covers are never offloaded in clear by the hardware flow
+table: they always go through the transform. The CP9XLite crypto engine
+has no driver yet: software crypto only.
+Hardware flow offloading is **on by default** in the published images (`flow_offloading_hw=1` in the
+firewall defaults, see above); until it is enabled, every flow goes through the CPU.
+The NP also has an internal virtual switch: a Linux bridge of two lan ports or more is switched there
+(**switchdev active by default**). Routed flows between a port outside the bridge (`wan`) and a port of an
+NP-switched bridge (`br-lan` with two ports or more, the default OpenWrt configuration) are offloaded too
+(module parameter `ft_sw_mixed` of `fortinet-np6xlite`, 1 by default; 0 = these flows stay on the CPU):
+routed IPv4 TCP measured at about **941 Mbit/s, at least 99.98 % offloaded**, with a bridge of 1, 2 or 4 ports.
+A bond of NP ports is served through an output trunk of the NP
+(failover in about 100 ms, validated on three lan ports). See the sections of the 40F family and of the
+80F in [Devices](#devices).
+
+**SPAN (port mirroring) copies.** Two parameters of the `fortinet-np6xlite` module, `tx_mirror_bcast` and
+`tx_mirror_unknown` (both **1 by default**), make the NP copy to a hardware egress mirror set on a member
+of the bridge the frames that the stock firmware copies there: host broadcasts (ARP, DHCP…) and flooded
+unknown unicast. See [Known limitations](#known-limitations) for what these parameters do not honour.
+
+This release also carries the fixes of the code audit of the previous one: hardware counter reads, the VLAN
+state of a bond leaving the bridge, the error paths of the switch table writes, and the pinning of the
+user-added bridge entries are corrected.
+
 **FortiGate 100D.** The 100D has no network processor, so none of the columns above applies to it: routing,
 NAT and crypto run on the CPU, and the CP8 crypto engine has no driver in the image. What it offloads is
 **bridging** and the features around it, in its BCM53314 switch chip (see its section in
@@ -164,7 +213,7 @@ NAT and crypto run on the CPU, and the CP8 crypto engine has no driver in the im
 - The Linux crypto driver is called `fortinet-cp7` (algorithms `*-cp7`); it drives the VPN_LITE engine
   of SoC1 and the VPN engine integrated in SoC2 (both possibly derived from Fortinet's CP7 design; no CP7 was
   available for comparison, so this is not confirmed).
-- **SoC3** (60E) has an on-chip crypto engine, but no driver yet.
+- **SoC3** (60E) and **SoC4** (40F family, 80F) have an on-chip crypto engine, but no driver yet.
 - **WireGuard** and **OpenVPN** have no hardware acceleration and run on the CPU. OpenVPN uses its kernel
   data channel (DCO, the mainline `ovpn` module) when the cipher allows it, ChaCha20-Poly1305 for instance;
   AES-256-CBC stays in user space.
@@ -199,15 +248,20 @@ make menuconfig
 
 In `make menuconfig`, select:
 
-| Option | FortiGate 60D | FortiGate 90D | FortiGate 60E | FortiGate 100D |
-|---|---|---|---|---|
-| Target System | `Fortinet FortiSOC` | `Fortinet FortiSOC` | `Fortinet FortiSOC` | `x86` |
-| Subtarget | `FortiSOC2` | `FortiSOC2` | `FortiSOC3` | `Fortinet FortiGate (x86)` |
-| Target Profile | `FortiGate 60D` | `FortiGate 90D` | `FortiGate 60E` | `FortiGate 100D` |
+| Model | Target System | Subtarget | Target Profile |
+|---|---|---|---|
+| FortiGate 60D | `Fortinet FortiSOC` | `FortiSOC2` | `FortiGate 60D` |
+| FortiGate 90D | `Fortinet FortiSOC` | `FortiSOC2` | `FortiGate 90D` |
+| FortiGate 60E | `Fortinet FortiSOC` | `FortiSOC3` | `FortiGate 60E` |
+| FortiGate 100D | `x86` | `Fortinet FortiGate (x86)` | `FortiGate 100D` |
+| FortiGate 40F | `Fortinet FortiSOC` | `FortiSOC4` | `FortiGate 40F` |
+| FortiGate 40F-3G4G | `Fortinet FortiSOC` | `FortiSOC4` | `FortiGate 40F-3G4G` |
+| FortiWiFi 40F | `Fortinet FortiSOC` | `FortiSOC4` | `FortiWiFi 40F` |
+| FortiWiFi 40F-3G4G | `Fortinet FortiSOC` | `FortiSOC4` | `FortiWiFi 40F-3G4G` |
+| FortiGate 80F | `Fortinet FortiSOC` | `FortiSOC4` | `FortiGate 80F` |
 
-The device profile brings the drivers, the firewall with hardware flow offload, IPsec (IPv4 and IPv6, with
-the outbound offload of the NP: NP4Lite on the 60D and the 90D, NP6Lite on the 60E) and the installer. It
-also **includes** the web interface and the VPN packages; nothing else has to be selected:
+The device profile brings the drivers, the firewall (on SoC4: hardware flow offloading enabled by
+default), the installer and the web interface and VPN packages; nothing else has to be selected:
 
 | Package (included in the 60D, 90D and 60E profiles) | For |
 |---|---|
@@ -233,6 +287,32 @@ On FortiSOC2, the ramdisk compression also defaults to gzip, which the boot load
 [Image layout](#image-layout)) and which the build checks. All the measurements below were made with these
 packages built in.
 
+The SoC4 profiles (40F family and 80F) bring the NP6XLite driver, the installer, the USB, sensor, TRNG and
+watchdog modules, the bonding driver, the web interface over HTTPS and the VPN packages:
+
+| Package (SoC4 profiles: 40F family, 80F) | For |
+|---|---|
+| `luci`, `luci-ssl` | web interface; LuCI serves HTTPS (self-signed certificate) in addition to HTTP, and HTTP is not redirected to HTTPS |
+| `kmod-wireguard`, `wireguard-tools`, `luci-proto-wireguard` | WireGuard |
+| `kmod-ipsec`, `kmod-ipsec4`, `kmod-ipsec6`, `kmod-xfrm-interface`, `xfrm`, `luci-proto-xfrm`, `kmod-vrf`, `kmod-crypto-seqiv`, `kmod-crypto-gcm`, `kmod-crypto-ccm`, `kmod-crypto-cmac`, `kmod-crypto-sha256`, `strongswan` (`strongswan-minimal`, `strongswan-swanctl` and their plugins) | IPsec (strongSwan with swanctl, xfrm interfaces) |
+| `kmod-bonding` | link aggregation |
+
+The FortiWiFi 40F variants add the WiFi radio and its tooling:
+
+| Package (FortiWiFi 40F variants) | For |
+|---|---|
+| `kmod-pcie-fsoc4` | PCIe root complex |
+| `kmod-ath10k-ct`, `ath10k-firmware-qca9984-ct` | the QCA9984 radio (ath10k) |
+| `wpad-basic-mbedtls`, `hostapd-common`, `wifi-scripts`, `iw` | access point (WPA2/WPA3 personal), WiFi scripts |
+
+The 3G4G variants (FortiGate 40F-3G4G, FortiWiFi 40F-3G4G) add the LTE modem:
+
+| Package (3G4G variants) | For |
+|---|---|
+| `kmod-usb-net-qmi-wwan`, `uqmi`, `luci-proto-qmi` | the EM7565 modem in QMI mode, `wwan` interface |
+| `kmod-usb-net-cdc-mbim`, `umbim` | MBIM mode of the modem |
+| `kmod-usb-serial-option`, `kmod-usb-serial-qualcomm` | the serial ports of the modem |
+
 The 100D profile is described in its own section ([Devices](#devices)): it brings the switch driver, the
 tools of what the switch offloads, LuCI and the fan control, but neither WireGuard nor OpenVPN.
 
@@ -243,6 +323,7 @@ tools of what the switch offloads, LuCI and the fan control, but neither WireGua
 | 60D, 90D | commit `59b1585d5e1` | see [Known limitations](#known-limitations) for later revisions |
 | 60E | commit `0b2480e6ba2` (`r0+37780-0b2480e6ba2`) | exact recipe below |
 | 100D | head of the `fgtwrt` branch | no image published and no revision pinned yet: this README describes the state of the branch |
+| 40F family, 80F | head of the `fgtwrt` branch | SoC4 release train 1: no pinned revision, the README describes the state of the branch |
 
 Then build:
 
@@ -254,7 +335,11 @@ The image is `bin/targets/fortisoc/<subtarget>/openwrt-fortisoc-<subtarget>-<dev
 for the 60D, `bin/targets/fortisoc/fsoc2/openwrt-fortisoc-fsoc2-fortinet_fg-60d-initramfs-kernel.bin`
 (90D: `…-fortinet_fg-90d-initramfs-kernel.bin`; 60E:
 `bin/targets/fortisoc/fsoc3/openwrt-fortisoc-fsoc3-fortinet_fg-60e-initramfs-kernel.bin`; 100D:
-`bin/targets/x86/fortigate/openwrt-x86-fortigate-fortinet_fg-100d-initramfs-kernel.bin`).
+`bin/targets/x86/fortigate/openwrt-x86-fortigate-fortinet_fg-100d-initramfs-kernel.bin`; 40F:
+`bin/targets/fortisoc/fsoc4/openwrt-fortisoc-fsoc4-fortinet_fg-40f-initramfs-kernel.bin`; FortiGate 40F-3G4G:
+`…-fortinet_fgt-40f-3g4g-…`; FortiWiFi 40F: `…-fortinet_fwf-40f-…`; FortiWiFi 40F-3G4G:
+`bin/targets/fortisoc/fsoc4/openwrt-fortisoc-fsoc4-fortinet_fwf-40f-3g4g-initramfs-kernel.bin`; 80F:
+`bin/targets/fortisoc/fsoc4/openwrt-fortisoc-fsoc4-fortinet_fg-80f-initramfs-kernel.bin`).
 
 This **single file** is used for both steps: the TFTP boot to RAM and the installation with `sysupgrade`.
 On the 60D and the 90D, the build refuses a kernel file too large for the boot loader (see the 60D section);
@@ -271,6 +356,33 @@ EOF
 make defconfig
 make -j"$(nproc)"
 ```
+
+The SoC4 images were built and checked with the package feeds pinned to the revisions given in the
+exact recipe of the 60E below (same `feeds.conf`); the current head of the feeds may give other package
+versions. On the SoC4 models (40F family and 80F), the same three-line recipe — the target, the subtarget and the
+device profile, then `make defconfig`, no diffconfig — gives the image to boot from RAM and to install
+with persistent storage:
+
+```sh
+cat > .config <<'EOF'
+CONFIG_TARGET_fortisoc=y
+CONFIG_TARGET_fortisoc_fsoc4=y
+CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fg-40f=y
+EOF
+make defconfig
+make -j"$(nproc)"
+```
+
+For the other SoC4 variants, replace the last line with
+`CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fgt-40f-3g4g=y` (FortiGate 40F-3G4G),
+`CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fwf-40f=y` (FortiWiFi 40F),
+`CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fwf-40f-3g4g=y` (FortiWiFi 40F-3G4G) or
+`CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fg-80f=y` (FortiGate 80F).
+
+The ramdisk compression defaults to gzip on the SoC4 models too. `make DTS_CPPFLAGS=-DFG40F_STRICT` (80F: `-DFG80F_STRICT`) builds a
+test image that never writes to the eMMC (no installer, no persistent storage). After changing
+`DTS_CPPFLAGS`, remove the `.dtb` and the `.image_install` stamp of the kernel build directory
+(`build_dir/target-*/linux-fortisoc_fsoc4/`), or the previous device tree is kept.
 
 <details>
 <summary><b>Exact recipe of the published 60E image</b></summary>
@@ -321,19 +433,22 @@ Pre-built images may be published later; until then, build from source.
 
    | Interface | Ports | Setting |
    |---|---|---|
-   | LAN | the `internal*` ports, bridged | `192.168.1.1`, DHCP server |
-   | WAN | `wan1` | DHCP client |
-   | — | `dmz`, `wan2` | not configured |
+   | LAN | the `internal*` ports, bridged (40F family: `lan1`, `lan2`, `lan3` and `a`; 80F: `internal1`…`internal6`) | `192.168.1.1`, DHCP server |
+   | WAN | `wan1` (40F family: `wan`) | DHCP client |
+   | WWAN (3G4G variants only) | the LTE modem | QMI, DHCP client, in the `wan` zone |
+   | — | `dmz`, `wan2` (none on the 40F family; 80F: `wan2`, `a` and `b`) | not configured |
 
-   Log in with `ssh root@192.168.1.1`, or with the web interface at `http://192.168.1.1` (LuCI is in the
-   device profiles).
+   Log in with `ssh root@192.168.1.1`, or with the web interface at `http://192.168.1.1` or
+   `https://192.168.1.1` (LuCI is in the device profiles of every model; HTTP answers without redirecting
+   to HTTPS, and the HTTPS certificate is self-signed).
 
    The 100D has its own layout (`port1`…`port16` bridged as LAN, `wan1` as WAN and `wan2` as a second DHCP
    WAN; `dmz`, `mgmt`, `ha1` and `ha2` not configured): see its section.
 
 Everything runs in RAM: **nothing is written to the appliance**, and all changes are lost at the next reboot.
-(100D exception: this holds on a unit where OpenWrt was never installed. Once partition 2 holds OpenWrt, the
-image mounts and writes its persistent storage; see the 100D installation notes.)
+(100D and SoC4 exception: this holds on a unit where OpenWrt was never installed. Once partition 2 holds
+OpenWrt, the image mounts and writes its persistent storage; see the installation notes of the 100D and of
+the SoC4 models.)
 This is the recommended way to check that your unit works before installing.
 
 ### 3. Install with `sysupgrade` (persistent)
@@ -341,14 +456,17 @@ This is the recommended way to check that your unit works before installing.
 From OpenWrt running in RAM, copy the **same image** to the appliance and run `sysupgrade -n`:
 
 ```sh
-scp -O openwrt-fortisoc-fsoc2-fortinet_fg-60d-initramfs-kernel.bin root@192.168.1.1:/tmp/
-ssh root@192.168.1.1 sysupgrade -n /tmp/openwrt-fortisoc-fsoc2-fortinet_fg-60d-initramfs-kernel.bin
+scp -O openwrt-fortisoc-fsoc4-fortinet_fg-40f-initramfs-kernel.bin root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 sysupgrade -n /tmp/openwrt-fortisoc-fsoc4-fortinet_fg-40f-initramfs-kernel.bin
 ```
+
+(Here the image of the FortiGate 40F: use the one built for your model, for example
+`openwrt-fortisoc-fsoc4-fortinet_fg-80f-initramfs-kernel.bin` on the 80F or
+`openwrt-fortisoc-fsoc2-fortinet_fg-60d-initramfs-kernel.bin` on the 60D.)
 
 On every model the image goes into the OpenWrt firmware slot, which becomes the default boot, and the rest
 of the slot becomes persistent storage (overlay); the stock firmware stays in the other slot, and **[B]** in
-the boot loader menu switches between slots. The OpenWrt slot depends on the model: see its installation
-notes.
+the boot loader menu switches between slots. The OpenWrt slot depends on the model: see its installation notes.
 
 **What the installer checks.** It refuses to write anything, with a message, unless:
 
@@ -496,7 +614,7 @@ The NP4Lite cannot offload IPv6: in *hw* mode, IPv6 flows use the software flowt
 | Test | hw (fwd / rev) | sw (fwd / rev) | none (fwd / rev) |
 |---|---|---|---|
 | Routing, TCP, 1 stream | 353.9 / 289.7 | 351.2 / 286.2 | 289.1 / 213.8 |
-| Routing, TCP, 8 streams | 337.5 / 276.3 | 334.1 / 274.1 | 258.8 / 192.4 |
+| Routing, TCP, 8 streams | 337.5 / 276.3 | 334.1 / 274.1 | 258.2 / 192.4 |
 | Routing, UDP, 940 Mbit/s offered | 388.9 / 387.2, 58.2 % / 57.0 % lost | 386.9 / 384.8, 58.0 % / 57.2 % lost | 365.3 / 363.2, 60.7 % / 59.4 % lost |
 | SNAT (masquerade), TCP | 346.3 / 282.5 | 341.6 / 278.4 | 284.2 / 207.2 |
 
@@ -559,7 +677,7 @@ the host saw no clear-text packet of the protected flows leave the appliance.
 |---|---|---|
 | AES-128-CBC + HMAC-SHA1 | 96.9 / 81.0 | 72.9 / 59.8 |
 | AES-128-GCM | 35.8 / 31.2 | 32.6 / 28.5 |
-| ChaCha20-Poly1305 | 78.0 / 57.6 | 62.1 / 49.9 |
+| ChaCha20-Poly1305 | 78.0 / 57.6 | 62.5 / 49.9 |
 
 #### WireGuard and OpenVPN (appliance as tunnel end point)
 
@@ -570,7 +688,7 @@ the host saw no clear-text packet of the protected flows leave the appliance.
 | OpenVPN, ChaCha20-Poly1305, kernel data channel (DCO) | IPv4 | 78.5 / 56.2 | 74.6 / 54.3 |
 | OpenVPN, ChaCha20-Poly1305, DCO | IPv6 | 76.6 / 53.9 | 70.7 / 52.2 |
 | OpenVPN, AES-256-CBC + HMAC-SHA256, user space | IPv4 | 18.3 / 16.6 | 17.2 / 16.1 |
-| OpenVPN, AES-256-CBC + HMAC-SHA256, user space | IPv6 | 16.8 / 14.7 | 15.5 / 14.2 |
+| OpenVPN, AES-256-CBC + HMAC-SHA256, user space | IPv6 | 16.8 / 14.5 | 15.5 / 14.2 |
 
 CPU at 100 % in every case. The peer runs OpenVPN without DCO.
 
@@ -843,9 +961,9 @@ other test interfaces in the flow table; UDP offload switched off (`ft_udp` 0) d
 `wan1` side to the `wan2` side, *rev* = `iperf3 -R`. NAT66: the translation rule was put in a separate nftables
 table (`masquerade` of IPv6 towards `wan2`; for the second row, the same masquerade plus a `dnat` of the `iperf3`
 port), offload checked in the connection tracking table. IPsec: manual-keyed SAs, the appliance encrypts and
-sends (*out*) towards the test host, which decrypts; the inbound SA of the appliance stays in software; a counter
-on the test host saw no clear-text packet of the protected flow leave the appliance. 100 Mbit/s: speed forced
-with `ethtool` on each WAN port in turn.
+sends (*out*) towards the test host, which decrypts; the inbound SA of the appliance stays in software; a
+counter on the test host saw no clear-text packet of the protected flow leave the appliance. 100 Mbit/s: speed
+forced with `ethtool` on each WAN port in turn.
 
 #### IPsec, software (60E)
 
@@ -873,7 +991,7 @@ Measured on the previous image.
 | WireGuard | IPv6 | 537.0 / 504.2 | 582.9 / 511.5 | 84–94 % |
 | OpenVPN, ChaCha20-Poly1305, kernel data channel (DCO) | IPv4 | 268.3 / 195.9 | 227.4 / 178.5 | about 25 % (one core) |
 | OpenVPN, ChaCha20-Poly1305, DCO | IPv6 | 259.4 / 180.8 | 213.9 / 165.9 | about 25 % (one core) |
-| OpenVPN, AES-256-CBC + HMAC-SHA256, user space | IPv4 | 45.4 / 43.6 | 44.8 / 42.1 | about 25 % (one core) |
+| OpenVPN, AES-256-CBC + HMAC-SHA256, user space | IPv4 | 45.4 / 43.6 | 44.2 / 42.1 | about 25 % (one core) |
 | OpenVPN, AES-256-CBC + HMAC-SHA256, user space | IPv6 | 42.5 / 39.8 | 41.9 / 38.7 | about 25 % (one core) |
 
 WireGuard spreads over the four cores; OpenVPN, with or without DCO, runs on one core. The peer runs OpenVPN
@@ -929,6 +1047,256 @@ without DCO.
 - Persistent storage is the rest of the 256 MiB firmware slot (240 MiB, ext4).
 - To go back to the stock firmware, choose **[B]** in the boot loader menu: OpenWrt and its overlay stay in
   partition 2, and **[B]** again brings them back.
+
+</details>
+
+<details open>
+<summary><b>FortiGate/FortiWiFi 40F family</b> — SoC4 · NP6XLite · CP9XLite — 🧪 Preview</summary>
+
+One board, four variants, same SoC and same base image; only the radio and the modem differ:
+**FortiGate 40F**, **FortiGate 40F-3G4G**, **FortiWiFi 40F** and **FortiWiFi 40F-3G4G**. A fanless desktop
+unit whose five front ports are MAC ports of the network processor (no switch chip).
+
+**Validated on hardware: the FortiGate 40F and the FortiWiFi 40F-3G4G.** The FortiGate 40F-3G4G and the
+FortiWiFi 40F are **built, not tested on hardware**.
+
+### Variants
+
+| Variant | WiFi radio | LTE modem | Extra LEDs |
+|---|---|---|---|
+| FortiGate 40F | — | — | — |
+| FortiGate 40F-3G4G | — | Sierra Wireless EM7565 (USB 3.0, QMI) | 3G/4G |
+| FortiWiFi 40F | Qualcomm Atheros QCA9984 (PCIe, ath10k) | — | WiFi |
+| FortiWiFi 40F-3G4G | QCA9984 (PCIe, ath10k) | EM7565 (USB 3.0, QMI) | 3G/4G, WiFi, SVC |
+
+### Specifications (common to the four variants)
+
+| Item | Value |
+|---|---|
+| SoC | SoC4 |
+| CPU | 4 × ARM Cortex-A53 (arm64) @ 1200 MHz (measured), GIC-400, CCI-500; only four of the eight cores of the SoC4 are usable on this board |
+| RAM | 2 GiB (1984 MiB in the device tree) |
+| Network processor | NP6XLite, with an internal virtual switch |
+| Crypto | CP9XLite, no driver yet |
+| Switch | none: every front port is a port of the NP |
+| PHYs | Marvell 88E1514 (`wan`), Marvell 88E1545 quad PHY (`lan1`…`lan3`, `a`) |
+| Ethernet ports | 5 × 1 GbE: `wan`, `lan1`, `lan2`, `lan3`, `a` |
+| Boot disk | internal eMMC, 3.56 GiB: two firmware slots and a data partition |
+| Boot flash | SPI NOR Macronix, 2 MiB (read-only) |
+| USB | one USB-A port (xHCI); the modem of the 3G4G variants is on the internal USB 3.0 bus |
+| Console | RJ-45 serial, 9600 8N1 |
+| LEDs | STATUS and HA (bicolour); link/activity and speed (bicolour) of each port |
+| Buttons | reset |
+| RTC | on-chip, **writable** (`hwclock -w`; the time is kept across reboots and power cuts) |
+| Power | 12 V DC input, fanless |
+
+### Hardware topology
+
+```mermaid
+flowchart LR
+  CPU["CPU<br/>4 × Cortex-A53 (of 8)"]
+  NP["NP6XLite<br/>network processor"]
+  PW["88E1514 PHY"]
+  PL["88E1545 quad PHY"]
+  WIFI["QCA9984<br/>WiFi radio<br/>(FortiWiFi variants)"]
+  LTE["EM7565<br/>LTE modem<br/>(3G4G variants)"]
+  CPU --- NP
+  CPU -- "PCIe" --- WIFI
+  CPU -- "USB 3.0" --- LTE
+  NP -- "SGMII" --- PW --- WAN(["wan"])
+  NP -- "4 ports" --- PL --- LAN(["lan1, lan2, lan3, a"])
+  LTE --- WWAN(["wwan0"])
+```
+
+**Hardware offload scope.** Each front port is its own network interface. Flows of the nftables flow table
+between any two ports are offloaded to the session engine of the NP: IPv4 and IPv6, TCP and UDP, routed or
+translated (SNAT, DNAT, port translation), also through 802.1Q VLAN interfaces of the ports. Hardware flow
+offloading is **enabled by default** in the published image (`flow_offloading=1`, `flow_offloading_hw=1`
+in the firewall defaults; visible and reversible in the Firewall page of LuCI). By default, `lan1`, `lan2`,
+`lan3` and `a` form the `br-lan` bridge; the bridge is switched by the internal virtual switch of the NP
+(**switchdev active by default**), and its address table is reported to the bridge.
+
+The host receive path has four queues, one per CPU, queue 0 pinned to CPU 0 (`rx_nq=4`, `rx_map=0xf`):
+at probe, the host traffic of the front ports is spread over them by the NP.
+
+**Link aggregation.** A bond of NP ports (802.3ad, balance-xor, active-backup) is served through an output
+trunk of the NP (LIF 96): a flow to the bond is offloaded once, and a change of the members that may send is
+one table write, no flow rewritten; a flow from the bond is one session per member. The PHY of each lan
+member (88E1545) gets a fast link down of 10 ms (`phy_fld_ms`; the link state is polled every 100 ms,
+`link_poll_ms`), so the loss of a lan member fails over in about 100 ms (132 ms at most in our runs, no false
+link down). The `wan` PHY (88E1514) has no fast link down: its link loss is seen after about 750 ms (1000BASE-T).
+Validated with `lan2` + `lan3` + `a` (802.3ad). The driver accepts any NP port as a member, `wan` included,
+but bonds with `wan` or `lan1` were not tested. The image includes the bonding driver (`kmod-bonding`); to
+configure the bond with UCI, add `proto-bonding` from the packages feed.
+
+Read-only parameters of the `fortinet_np6xlite` module, set at load in `/etc/modules.d` (the defaults are
+the tested values): `rx_nq` (4), `rx_nq_init` (3), `rx_map` (`0xf`), `link_poll_ms` (100), `phy_fld_ms` (10;
+0 leaves the PHYs alone), `sse_pht_buckets` and `sse_oft_buckets` (1024 each: sizes of the session engine
+tables).
+
+The diagnostic parameters of the `fortinet-np6xlite` and `pcie-fsoc4` modules were **renamed** before this release; the old
+names are **ignored** (no migration is performed, and a configuration that still sets an old name silently
+falls back to the default). Use the names listed by `modinfo fortinet_np6xlite` and `modinfo pcie_fsoc4` only.
+
+### Default settings of the image
+
+The published image ships with these defaults (no manual tuning needed):
+
+- **Hardware watchdog active**: loaded at boot, taken over by procd with a **30 s** timeout — a frozen
+  appliance reboots by itself.
+- **Hardware flow offloading on** (`flow_offloading=1`, `flow_offloading_hw=1`), visible in the Firewall
+  page of LuCI.
+- **Switchdev on**: bridges of lan ports are switched in the NP.
+- **One-million-flow defaults**: `nf_conntrack_max` = 1 200 000, conntrack hash table = 1 048 576 entries,
+  `nf_flowtable_tcp_timeout` = 300 s, and the NP driver flow cap (`host_guard_flows`) = 1 048 576 flows.
+  To change them, set your own values in `/etc/sysctl.conf` or in a file of `/etc/sysctl.d/`, for example:
+
+  ```sh
+  echo 'net.netfilter.nf_conntrack_max = 1200000' >> /etc/sysctl.d/99-custom.conf
+  ```
+
+- **LuCI over HTTPS** (`luci-ssl`): LuCI also serves plain HTTP, which is **not** redirected to HTTPS, and
+  the HTTPS certificate is self-signed (browser warning expected).
+- **VPN packages included**: WireGuard (`kmod-wireguard`, `wireguard-tools`, `luci-proto-wireguard`) and
+  IPsec/xfrm (`kmod-ipsec`, `kmod-ipsec4`, `kmod-ipsec6`, `kmod-xfrm-interface`, `kmod-vrf`,
+  `kmod-crypto-seqiv`, `strongswan`, `xfrm`).
+
+### WiFi (FortiWiFi 40F and FortiWiFi 40F-3G4G)
+
+The QCA9984 radio (dual band 2.4 / 5 GHz, 802.11ac Wave 2, on PCIe) is driven by `ath10k` with the QCA9984
+firmware of the `ath10k-firmware-qca9984-ct` package, and served by `wpad-basic-mbedtls` (WPA2/WPA3
+personal). At the first boot the radio `radio0` gets the country **US** (the country of its board data);
+its access point interface `default_radio0` is created **disabled** and **open** (SSID `OpenWrt`, encryption
+`none`, no key), so no access point is up. Set your own country, then an SSID, an encryption and a key,
+and enable the interface:
+
+```sh
+fwf40f-wifi-country FR                                 # your country code (two upper case letters)
+uci set wireless.default_radio0.ssid='MyNetwork'
+uci set wireless.default_radio0.encryption='sae-mixed' # WPA2/WPA3 personal; 'psk2' for WPA2 only
+uci set wireless.default_radio0.key='a passphrase of 8 to 63 characters'
+uci set wireless.default_radio0.disabled=0
+uci commit wireless
+wifi reload
+```
+
+The same settings are in LuCI under Network > Wireless. `fwf40f-wifi-country` sets the country of the
+radios of `/etc/config/wireless` and of the default configuration of a radio not configured yet; a country
+kept by a `sysupgrade` that keeps the configuration is never changed at boot.
+
+The image ships the **public** QCA9984 board data. If the radio does not come up on your unit, replace
+`/lib/firmware/ath10k/QCA9984/hw1.0/board-2.bin` with the board data of your own unit (extracted from its
+stock firmware), as ath10k board data is unit-specific.
+
+### LTE (FortiGate 40F-3G4G and FortiWiFi 40F-3G4G)
+
+The Sierra Wireless EM7565 modem (LTE Cat-12, on USB 3.0) is driven in QMI mode: the `wwan` interface
+(`proto qmi`, in the `wan` firewall zone, `auto 1`, manageable from LuCI with `luci-proto-qmi`) brings up a
+cellular session and gets an address by DHCP; `uqmi` is in the image. A SIM card in slot 1 (no PIN) is
+required. The interface is watched: after a loss of session or a change of address, the session is
+brought up again automatically (about 45–90 s observed). Set the APN if your carrier needs one
+(`uci set network.wwan.apn='…'`).
+
+### Image layout
+
+The image is one container written into partition 2 of the eMMC (256 MiB slot): the kernel file with its
+device tree, and a separate `rootfs.gz` ramdisk loaded by the boot loader. The container fills the first
+**32 MiB** of the slot (65 528 sectors); the rest of the slot (224 MiB) is the persistent storage,
+formatted as ext4 at the first boot. (Units already running an earlier 16 MiB image move to the 32 MiB
+layout at the next installation: the persistent area is then shifted and reformatted.)
+At probe, the network
+driver plays a register initialisation sequence of the NP, a data file installed in `/lib/firmware`
+(`np6xlite-hwinit.seq`), and falls back to its built-in initialisation if a line fails.
+
+### Benchmarks
+
+Measured on our test setup in December 2026, on **one FortiGate 40F unit**, with the published image as
+installed, no manual tuning (hardware flow offloading on by default), TCP goodput, one stream, median of
+3 runs of 10 s, both directions:
+
+| Test | Result | CPU |
+|---|---|---|
+| Routing between `lan1` and `wan`, IPv4, hardware flow offload, TCP | **941 / 941 Mbit/s** | about 5 % |
+| SNAT (masquerade), TCP, offloaded | **941 / 941 Mbit/s** | about 5 % |
+| DNAT (port forward), TCP, offloaded | **941 / 941 Mbit/s** | about 5 % |
+| Routing, UDP, 940 Mbit/s offered, offloaded | **940 / 940 Mbit/s**, 0 % loss | about 5 % |
+| Concurrent offloaded flows held under load | **1 048 576 flows** (524 288 TCP connections) held 30 min, 0.03 % loss | about 37 % |
+
+**Offloaded IPsec (both directions), measured on this release:** 902/903 Mbit/s (AES-128-CBC +
+HMAC-SHA1-96), 900/900 Mbit/s (AES-256-CBC + HMAC-SHA256-128), 905/905 Mbit/s (AES-GCM), 307/302 Mbit/s
+(3DES). See the NP6XLite section for the full list of offloaded and refused algorithms.
+
+### OpenWrt features
+
+| Feature | Status |
+|---|---|
+| Ethernet ports `wan`, `lan1`, `lan2`, `lan3`, `a` | ✅ Validated (FortiGate 40F) |
+| Hardware flow offload, IPv4/IPv6 routing, SNAT, DNAT, port translation, VLAN uppers — **on by default** | ✅ Validated (FortiGate 40F) |
+| Switchdev: bridge of lan ports switched in the NP — **active by default** | ✅ Validated (FortiGate 40F) |
+| IPv6 routing offload, IPv6 with one translated address | ✅ Validated (routed, SNAT6, DNAT6) |
+| Offload through 802.1Q VLAN interfaces of the ports | ✅ Validated |
+| Four host receive queues, one per CPU, queue 0 pinned | ✅ Validated |
+| Bond (LAG) of NP ports offloaded, failover in about 100 ms | ✅ Validated (802.3ad, `lan2` + `lan3` + `a`); bonds with `wan` or `lan1` not tested; needs `kmod-bonding` (included) |
+| WiFi access point (QCA9984, WPA2/WPA3, country US by default, access point disabled at first boot) | ✅ Validated on the previous release (FortiWiFi 40F-3G4G); not re-qualified on this version |
+| LTE modem (EM7565, QMI, `wwan` with `luci-proto-qmi`, auto-recovery of the session) | ✅ Validated on the previous release (FortiWiFi 40F-3G4G); not re-qualified on this version |
+| Hardware watchdog, active (procd, 30 s) | ✅ Validated |
+| RTC, writable | ✅ Validated: time kept across reboots and power cuts |
+| Persistent storage (overlay) | ✅ Validated: survives reboots and power cuts |
+| `sysupgrade -n` | ✅ Validated |
+| Back to stock with [B] and back to OpenWrt | ✅ Validated |
+| Port LEDs (link/activity, speed), STATUS/HA LEDs | ✅ Validated; 3G/4G and WiFi LEDs 🧪 partial |
+| USB-A port | 🧪 Partial: xHCI glue with warm reboot workarounds, read tests only |
+| Temperature sensor, random number generator | 🧪 Drivers installed, loaded by hand |
+| Offloaded IPsec (ESP, both directions) | ✅ Validated: 902/903 Mbit/s (AES-128-CBC + HMAC-SHA1-96), 900/900 (AES-256-CBC + HMAC-SHA256-128), 905/905 (AES-GCM), 307/302 (3DES) |
+| Crypto engine (CP9XLite) | ❌ no driver yet |
+
+### Installation notes
+
+> [!WARNING]
+> On the 40F family, OpenWrt is always installed into **partition 2** (firmware image 1) of the internal
+> eMMC, which then becomes the default boot partition. **Before installing, make sure the stock firmware
+> runs from partition 1**: if needed, use **[B]** in the boot loader menu to switch to it, and check that it
+> boots. Anything in partition 2 is overwritten.
+
+- In the boot loader menu, **[R]** boots the image from RAM over TFTP through the `wan` port and **[B]**
+  switches the default boot partition; the other entries are left alone.
+- Install from OpenWrt booted from RAM with `sysupgrade -n`, with the image of the default build (see
+  [Getting started](#getting-started)). The installer refuses to write if partition 2 is the default boot and does not hold OpenWrt, or if partition 1 holds no firmware.
+- Once partition 2 holds OpenWrt, do not boot an OpenWrt image from RAM with **[R]** any more: it would
+  mount and change the persistent storage of partition 2. Update from the installed OpenWrt with `sysupgrade`.
+- Persistent storage is the rest of the 256 MiB firmware slot (224 MiB, ext4).
+- To go back to the stock firmware, choose **[B]** in the boot loader menu: OpenWrt and its overlay stay in partition 2, and **[B]** again brings them back.
+- After a kernel panic the unit reboots 3 s later (`kernel.panic=3`, OpenWrt default from
+  `/etc/sysctl.d/10-default.conf`; 1 s before it is applied early in the boot).
+- **FortiWiFi 40F-3G4G**: the boot loader of this model verifies image signatures at its factory security
+  level and refuses unsigned images. Lower the verification level to 1 in the boot loader setup (the
+  **[I]** sub-menu, a persistent setting: set it back to the factory level afterwards if you want) before
+  booting our image.
+
+</details>
+
+<details>
+<summary><b>FortiGate 80F</b> — SoC4 (8 cores) · NP6XLite · CP9XLite — 🧪 Preview, earlier revision</summary>
+
+The 80F is the bigger sibling of the 40F family: same SoC4 and NP6XLite, with all **8 CPU cores** of the SoC4
+usable (the 40F family is the exception: only four of them are usable on its board), **4 GiB RAM**, a rack
+unit with dual power supplies, NP ports plus **two SFP cages** and a **TPM 2.0** chip. The **RTC is
+writable**, as on the 40F.
+
+**Status.** The published 80F image is **regenerated from the current code and has not been re-tested on
+hardware with this build**; it was validated on hardware with an earlier revision.
+
+The same NP6XLite driver, the same default settings (hardware flow offloading and switchdev on, watchdog
+active, one-million-flow sysctls, 32 MiB container = 65 528 sectors in partition 2 of the eMMC, LuCI over
+HTTPS, VPN packages) and the same installation procedure as the 40F family apply, with the same driver changes of this release
+(SPAN copies, audit fixes, renamed module parameters); see the
+[40F family section](#devices) and the device tree in this repository for the port naming of this model.
+
+**TFTP port of [R].** Unlike the 40F, the boot loader of the 80F downloads the image through **`wan2`** by
+default (factory setting). Either connect your TFTP server to `wan2`, or switch the download port to `wan1`
+in the boot loader: `[C]: Configure TFTP parameters.`, then `[P]: Set firmware download port.`, and type
+the number shown for `WAN1` in the list (`8` on boot loader `05000100`; the prompt shows the current port,
+`[WAN2]`). The setting is kept by the boot loader.
 
 </details>
 
@@ -1126,8 +1494,7 @@ traffic). No routing, NAT or crypto benchmark yet.
 Most features were validated on test images built from the same sources. Those images carry a test overlay: static
 addresses, no DHCP client or server, no router advertisement, MGMT down, STP frames filtered on the front ports, fan
 profile `quiet`. The default network configuration above was then booted as such: an image built from the three target lines, from RAM on a unit with an empty partition 2, installed with `sysupgrade -n`, then from the disk (3 boots, one from cold). For that run the image was copied in by `wan1`, not from the LAN. The test
-image of the current driver was checked on the disk (3 boots, one from cold), and with `qos`, `fp`, `llproto=4`,
-`ptp=2` and `cmic=2` switched on alone, once each, before the driver took its present name (`qos` again after). That
+image of the current driver was checked on the disk (3 boots, one from cold), and with `qos`, `fp`, `llproto=4`, `ptp=2` and `cmic=2` switched on alone, once each, before the driver took its present name (`qos` again after). That
 is a loading check only: see [Known limitations](#known-limitations).
 
 | Feature | Status |
@@ -1171,9 +1538,7 @@ is a loading check only: see [Known limitations](#known-limitations).
   configuration, in which **[S]** (console speed) is stored and can leave the console silent for good.
 - Give the image a short name on the TFTP server (such as `image.out`): only names of that form were tried with
   this boot loader, not the long name of the build.
-- Boot from RAM first, then install from that RAM system with `sysupgrade -n` (see
-  [Getting started](#getting-started)). The installer refuses to write if partition 2 is the default boot and does
-  not hold OpenWrt, or if partition 1 holds no firmware.
+- Boot from RAM first, then install from that RAM system with `sysupgrade -n` (see [Getting started](#getting-started)). The installer refuses to write if partition 2 is the default boot and does not hold OpenWrt, or if partition 1 holds no firmware.
 - Once partition 2 holds OpenWrt, **do not boot an OpenWrt image from RAM any more**: the image carries the
   description of the persistent area in its command line, so it mounts and writes the persistent storage of
   partition 2 (this happened on our test setup with a test image). Update from the installed OpenWrt with
@@ -1193,6 +1558,67 @@ is a loading check only: see [Known limitations](#known-limitations).
 ---
 
 ## Known limitations
+
+**FortiGate/FortiWiFi 40F family and FortiGate 80F, network processor.** This release covers the
+**FortiGate 40F, the FortiGate 80F and the FortiWiFi 40F-3G4G** — all the same SoC; the release was
+qualified on the FortiGate 40F.
+
+- **Frames from the NP to the CPU are lost under a heavy load towards the appliance itself.** With a very
+  large number of connections ending on the appliance (beyond about 131 000 concurrent sessions), an
+  intermediate regime appears where 27 to 33 % of the frames from the NP to the CPU are lost; the earlier
+  single-queue driver also showed a collapse regime of 44 to 51 % on about 30 % of the boots, not seen in 7
+  runs with the four placed queues.
+  The stock firmware on the same unit showed no collapse in 9 boots, but loses about 20 % in the same test
+  either way. The loss happens inside the NP, before the host queues, and no counter of the driver sees it
+  (the debugfs `hifdrop` file of the driver reads the counters of the NP). Forwarded and offloaded traffic
+  is not affected.
+- **Rare freezes of our test unit under load**: a lock-up of the SoC with no console output, about one boot
+  in 7 to 9 under the heavy load above, also seen with the earlier single-queue driver; a power cycle
+  recovers it.
+- The host path has no interrupt: the driver polls its four receive queues (one NAPI context per CPU), and
+  the SoC4 image raises `net.core.netdev_max_backlog` to 10000.
+- Bonds: validated on `lan2` + `lan3` + `a` only; a bond with `wan` or `lan1` is accepted but was not
+  tested. One bond is offloaded at a time; a bond mixing NP ports and other interfaces is not offloaded.
+- **Offloaded IPsec (ESP) is measured on this release**, both directions: 902/903 Mbit/s (AES-128-CBC +
+  HMAC-SHA1-96), 900/900 (AES-256-CBC + HMAC-SHA256-128), 905/905 (AES-GCM), 307/302 (3DES). Eleven
+  algorithm combinations are offloaded by default; AES-CTR (rfc3686) and HMAC-SHA-256-96 are refused and
+  stay in software — and with packet offload a refused SA is not installed and the kernel does not fall
+  back to software (traffic lost). Use only the offloaded algorithm combinations with `hw_offload = packet`,
+  or `hw_offload = no` for a refused algorithm (AES-CTR, HMAC-SHA-256-96); never use `hw_offload = auto`
+  (the SA falls back to software but the outbound policy stays in packet mode, so outbound traffic is lost). Flows that an IPsec
+  policy covers are never offloaded in clear by the hardware flow table: they always go through the
+  transform. The CP9XLite crypto engine has **no driver**: software crypto only (WireGuard and IPsec run on the CPU
+  as everywhere else).
+- **Mixed routed / switched-bridge flows.** Routed flows between `wan` and a port of the NP-switched
+  bridge (`br-lan`, two ports or more — the default OpenWrt configuration) are offloaded by default
+  (`ft_sw_mixed` parameter of `fortinet-np6xlite`, 1; 0 = these flows stay on the CPU; measured: routed IPv4
+  TCP about 941 Mbit/s, at least 99.98 % offloaded, with a bridge of 1, 2 or 4 ports). **Not offloaded**
+  (forwarded by the CPU): multicast with only one end in the switched bridge, and flows from `wan` towards
+  a VLAN sub-interface of the bridge. A flow in progress follows the port where the host was when the flow
+  started, as with OpenWrt's software flow table.
+- **Anti-replay window**: the SoC4 images set strongSwan’s `charon.replay_window` to **2048** by default;
+  it can be overridden per connection with the UCI `replay_window` option.
+- The **hardware watchdog is active by default** (procd, 30 s): a frozen appliance reboots by itself.
+- Known limit: with `tx_mirror_bcast` or `tx_mirror_unknown` enabled (the default) and a hardware egress mirror set on a member of the bridge, host broadcasts and flooded unknown unicast frames are sent once through the switch and the bridge's per-port copies are dropped. Per-port egress filtering (nft `bridge` output/postrouting rules on `oifname`, tc or netdev egress hooks) and frames sent directly on a member port with the bridge MAC are therefore not honoured for those frames; set both parameters to 0 if you rely on them.
+- **With a bond member in the bridge, the egress mirror no longer copies the host's flooded frames**:
+  while any bond is a member of the bridge, the mirror set does not receive the host broadcasts / flooded
+  unknown unicast that `tx_mirror_bcast` / `tx_mirror_unknown` would otherwise copy there (the merge of
+  the host floods is skipped in that case).
+
+**40F family, WiFi and LTE variants (FortiWiFi 40F, FortiGate 40F-3G4G, FortiWiFi 40F-3G4G).**
+
+- **WiFi and LTE are not re-qualified on this version**: the QCA9984 radio and the EM7565 modem were
+  validated on the previous release (FortiWiFi 40F-3G4G) and have not been exercised on this one.
+- **FortiWiFi 40F-3G4G: the boot loader verifies image signatures at its factory security level** and
+  refuses unsigned images before offering to boot them. Lower the verification level to 1 in the boot
+  loader setup sub-menu first; the setting is persistent, set it back afterwards if you want.
+- **WiFi board data**: the image ships the public QCA9984 board data, and the country is **US** by default
+  (no access point is up at the first boot until you set your country, an SSID and a key, and enable it:
+  see its section). If the radio does not come up, use the board data extracted from your own unit's stock
+  firmware.
+- **LTE**: the modem is driven in QMI mode; throughput depends on the cell and the carrier (39.8–47.9 Mbit/s
+  in our bounded test, FortiWiFi 40F-3G4G).
+- **Jumbo frames** are enabled in the NP driver, but the interface MTU is left at 1500.
 
 **60D and 90D, network processor.**
 
@@ -1229,8 +1655,7 @@ is a loading check only: see [Known limitations](#known-limitations).
   peer and then fragmented) is dropped by the NP. The image clamps the TCP MSS of IPsec flows (1398 bytes) in
   the firewall, so TCP is not affected; large non-TCP packets can be lost.
 - **Inbound anti-replay is disabled** on offloaded SAs.
-- The NP checks that decrypted packets match the selector of their SA; an SA installed with an
-  any-to-any (`0.0.0.0/0`) selector, as some IKE daemons do, is not restricted by this check.
+- The NP checks that decrypted packets match the selector of their SA; an SA installed with an any-to-any (`0.0.0.0/0`) selector, as some IKE daemons do, is not restricted by this check.
 
 **60D and 90D, other.**
 
@@ -1298,8 +1723,8 @@ is a loading check only: see [Known limitations](#known-limitations).
   test frames are sent and received, but **nothing it receives reaches the network stack**, and no feature
   depends on it. A broadcast reaches it only if the CPU port is a member of the VLAN of the frame: a test entry
   that catches an unicast or multicast address does not catch a broadcast, whatever the VLAN of the entry. Stages 3
-  and 4 (`cmic_stage`) require `hwbridge` set to 0 and `link` 0, and are for test sessions only: `cmic_stage` 4 has no time
-  limit, the option replays it at each boot, and with the default `cmic_rx_act` it drops the broadcasts of `port1`.
+  and 4 (`cmic_stage`) require `hwbridge` set to 0 and `link` 0, and are for test sessions only: `cmic_stage` 4 has no
+  time limit, the option replays it at each boot, and with the default `cmic_rx_act` it drops the broadcasts of `port1`.
   After `not stopped` or `memory left` in the kernel log, cut the power: a channel that did not stop can still
   write to RAM.
 - **802.1X / EAPOL (`llproto=4`) is not demonstrated.** The test switch we have does not relay frames to
@@ -1314,8 +1739,8 @@ is a loading check only: see [Known limitations](#known-limitations).
   MGMT as a DSA port (`mgmt` is on by default: set it to 0 to use `lag`). The hardware LAG of front ports in an
   offloaded bridge (`lagf`, on by default) is a different option and does not have this restriction.
 - **LEDs of `wan2` and `ha1`.** The speed LED stays off and the link/activity LED is off and only flashes on
-  activity, instead of the stock behaviour; the cause is being investigated. The LEDs of `port1`…`port16` and the
-  STATUS LED were found conforming in a visual check on the front panel. Option `ledram` (off by default) hands the LEDs of `wan2`, MGMT, `ha1` and `ha2`
+  activity, instead of the stock behaviour; the cause is being investigated. The LEDs of `port1`…`port16`
+  and the STATUS LED were found conforming in a visual check on the front panel. Option `ledram` (off by default) hands the LEDs of `wan2`, MGMT, `ha1` and `ha2`
   to the LED processor of the switch, which does not run after a start from the disk: they stay lit.
 - **Fan control.** The `default` profile writes nothing: the chip keeps the table of the boot firmware. Our tests
   ran with `uci set fgtwrt.fan.profile=quiet`, then `uci commit fgtwrt` and `/etc/init.d/fgtwrt restart`, which writes
@@ -1355,7 +1780,10 @@ harness: the numbers in [Devices](#devices) come from it.
   switch ports are offloaded too (one bond measurement is given); on the 90D, the same tests were run on a
   subset (routing, bonds of switch ports, IPsec offload, VPN); on the 60E, the switch side is `dmz`, a
   bridge or a bond of switch ports; the results of the current 60E image are single 20 s runs, and some results
-  come from previous or earlier images (marked in its table).
+  come from previous or earlier images (marked in its table). On the 40F family, the tests are run between
+  `wan` and `lan1` on one FortiGate 40F unit, with the published image as installed (no manual tuning); the
+  WiFi and LTE figures come from a bounded test on a cellular link and a single WiFi client, on a FortiWiFi
+  40F-3G4G. The 80F figures come from an earlier revision of the image.
 
 | Test | Tool / method | Variants |
 |---|---|---|
@@ -1384,7 +1812,11 @@ Feedback is very welcome:
   - the output of `logread` and `dmesg`.
 - **Other FortiGate models** built on **SoC1, SoC2 or SoC3** are good candidates: if you own
   one, open an issue with its model name and boot log.
-- **SoC4-based models** have not been tested at all yet.
+- **SoC4-based models**: the FortiGate/FortiWiFi 40F family is supported (preview) — the FortiGate 40F and
+  the FortiWiFi 40F-3G4G validated on hardware, the FortiGate 40F-3G4G and the FortiWiFi 40F built, not
+  tested on hardware — and the FortiGate 80F is published as an earlier revision (image regenerated from the
+  current code, validated on hardware with an earlier revision). Other SoC4 models are good candidates:
+  open an issue with the model name and boot log.
 - **x86-based FortiGates** need hands-on access to the hardware; proposals are welcome and will be studied
   case by case.
 - **Help with models built on different hardware** is welcome too: get in touch through an issue.

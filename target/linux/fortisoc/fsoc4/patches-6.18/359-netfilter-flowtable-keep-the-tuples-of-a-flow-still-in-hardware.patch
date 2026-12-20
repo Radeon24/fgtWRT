@@ -1,0 +1,137 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: keep the tuples of a flow still in hardware
+
+The first teardown of a flow clears IPS_HW_OFFLOAD, while its hardware
+entry lives on until the delete work runs (a pass of the garbage
+collector or more). Meanwhile nf_nat_used_tuple_harder no longer sees
+the conntrack as offloaded: when the source ports are nearly exhausted,
+it evicts a closing TCP conntrack and hands its tuple to a new
+connection, whose replies then hit the stale hardware entry. Upstream
+keeps IPS_HW_OFFLOAD until the delete work and so refuses the tuple.
+
+A kernel-internal status bit, IPS_HW_OFFLOAD_PENDING, past the uapi
+ones, is set at the teardown of a flow offloaded to hardware and
+cleared by its delete work once the entries are removed; NAT counts it
+as offloaded. It is never shown as [HW_OFFLOAD] and never seen from
+user space: masked in the ctnetlink status, in the status filter of a
+ctnetlink dump and in the ct status loaded by nftables (a rule cannot
+match it); a status written from user space never reaches it
+(__nf_ct_change_status stops at __IPS_MAX_BIT). A software conntrack
+still shows no hardware offload.
+
+The delete work clears the bit as upstream clears IPS_HW_OFFLOAD there:
+a conntrack shared by two flows offloaded at once (a new flow set up
+under other tuples before the delete work of the old one) loses it with
+the first delete work, its tuples then free while the second hardware
+entry lives on. Neither bit is tracked per flow.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -67,6 +67,14 @@
+ #include <linux/types.h>
+ #include <linux/skbuff.h>
+ 
++/* Kernel-internal status bit, past the uapi ones and never shown to user
++ * space: the hardware entry of a flow torn down while offloaded to
++ * hardware is not removed yet. Its tuples still steer packets in the
++ * hardware, so they are not handed to another connection meanwhile.
++ */
++#define IPS_HW_OFFLOAD_PENDING_BIT	__IPS_MAX_BIT
++#define IPS_HW_OFFLOAD_PENDING		(1UL << IPS_HW_OFFLOAD_PENDING_BIT)
++
+ #include <net/netfilter/ipv4/nf_conntrack_ipv4.h>
+ #include <net/netfilter/ipv6/nf_conntrack_ipv6.h>
+ 
+--- a/net/netfilter/nf_conntrack_netlink.c
++++ b/net/netfilter/nf_conntrack_netlink.c
+@@ -166,7 +166,7 @@
+ 
+ static int ctnetlink_dump_status(struct sk_buff *skb, const struct nf_conn *ct)
+ {
+-	if (nla_put_be32(skb, CTA_STATUS, htonl(ct->status)))
++	if (nla_put_be32(skb, CTA_STATUS, htonl(ct->status & ~IPS_HW_OFFLOAD_PENDING)))
+ 		goto nla_put_failure;
+ 	return 0;
+ 
+@@ -1191,7 +1191,7 @@
+ 	if ((READ_ONCE(ct->mark) & filter->mark.mask) != filter->mark.val)
+ 		goto ignore_entry;
+ #endif
+-	status = (u32)READ_ONCE(ct->status);
++	status = (u32)READ_ONCE(ct->status) & ~IPS_HW_OFFLOAD_PENDING;
+ 	if ((status & filter->status.mask) != filter->status.val)
+ 		goto ignore_entry;
+ 
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -397,11 +397,15 @@
+ 	 * by then the classic path may have set up a new flow for the same
+ 	 * conntrack, under other tuples, and the offload flags are that
+ 	 * flow's. IPS_HW_OFFLOAD goes with IPS_OFFLOAD: from now on only a
+-	 * new flow offloaded to hardware sets it again.
++	 * new flow offloaded to hardware sets it again. The hardware entry
++	 * of a flow offloaded to hardware lives on until its delete work:
++	 * IPS_HW_OFFLOAD_PENDING keeps its tuples taken until then.
+ 	 */
+ 	if (test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
+ 		return;
+ 
++	if (test_bit(NF_FLOW_HW, &flow->flags))
++		set_bit(IPS_HW_OFFLOAD_PENDING_BIT, &flow->ct->status);
+ 	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
+ 	clear_bit(IPS_HW_OFFLOAD_BIT, &flow->ct->status);
+ 	flow_offload_fixup_ct(flow);
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1124,6 +1124,12 @@
+ 	flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_ORIGINAL);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+ 		flow_offload_tuple_del(offload, FLOW_OFFLOAD_DIR_REPLY);
++	/* The hardware entry is gone: the tuples are free again. Cleared
++	 * whatever other flow of the same conntrack may still be in
++	 * hardware, as upstream clears IPS_HW_OFFLOAD here: a conntrack
++	 * shared by two flows offloaded at once is not tracked per flow.
++	 */
++	clear_bit(IPS_HW_OFFLOAD_PENDING_BIT, &offload->flow->ct->status);
+ 	set_bit(NF_FLOW_HW_DEAD, &offload->flow->flags);
+ }
+ 
+--- a/net/netfilter/nf_nat_core.c
++++ b/net/netfilter/nf_nat_core.c
+@@ -337,7 +337,8 @@
+ 			 const struct nf_conn *ignored_conntrack,
+ 			 unsigned int attempts_left)
+ {
+-	static const unsigned long flags_offload = IPS_OFFLOAD | IPS_HW_OFFLOAD;
++	static const unsigned long flags_offload = IPS_OFFLOAD | IPS_HW_OFFLOAD |
++						   IPS_HW_OFFLOAD_PENDING;
+ 	struct nf_conntrack_tuple_hash *thash;
+ 	const struct nf_conntrack_zone *zone;
+ 	struct nf_conntrack_tuple reply;
+--- a/net/netfilter/nft_ct.c
++++ b/net/netfilter/nft_ct.c
+@@ -86,7 +86,8 @@
+ 		nft_reg_store8(dest, CTINFO2DIR(ctinfo));
+ 		return;
+ 	case NFT_CT_STATUS:
+-		*dest = ct->status;
++		/* the kernel-internal bit is never seen by a rule */
++		*dest = ct->status & ~IPS_HW_OFFLOAD_PENDING;
+ 		return;
+ #ifdef CONFIG_NF_CONNTRACK_MARK
+ 	case NFT_CT_MARK:
+--- a/net/netfilter/nft_ct_fast.c
++++ b/net/netfilter/nft_ct_fast.c
+@@ -40,7 +40,8 @@
+ 		nft_reg_store8(dest, CTINFO2DIR(ctinfo));
+ 		return;
+ 	case NFT_CT_STATUS:
+-		*dest = ct->status;
++		/* the kernel-internal bit is never seen by a rule */
++		*dest = ct->status & ~IPS_HW_OFFLOAD_PENDING;
+ 		return;
+ #ifdef CONFIG_NF_CONNTRACK_MARK
+ 	case NFT_CT_MARK:

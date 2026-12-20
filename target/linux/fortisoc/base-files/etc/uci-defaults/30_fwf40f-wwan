@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiWiFi 40F-3G4G: the LTE modem (EM7565, QMI) as the wwan interface,
+# in the wan zone, with a metric above the one of the wired wan so that it
+# carries the default route only when the wired one is down. No APN (an
+# empty one: the network provides it) and the IPv4v6 type, the values of
+# profile 1 the modem holds (qmi.sh writes them back to profile 1).
+# Brought up at boot as on any OpenWrt LTE router (auto 1, explicit);
+# fwf40f-lte-watch keeps an eye on the data session.
+case "$(cat /tmp/sysinfo/board_name 2>/dev/null)" in
+fortinet,fgt40f-3g4g|fortinet,fwf40f-3g4g) ;;
+*) exit 0 ;;
+esac
+[ -z "$(uci -q get network.wwan)" ] || exit 0
+
+uci -q batch <<'UCI'
+set network.wwan=interface
+set network.wwan.proto='qmi'
+set network.wwan.device='/dev/cdc-wdm0'
+set network.wwan.pdptype='ipv4v6'
+set network.wwan.auth='none'
+set network.wwan.metric='10'
+set network.wwan.auto='1'
+commit network
+UCI
+
+for z in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)=zone$/\1/p"); do
+	[ "$(uci -q get firewall.$z.name)" = wan ] || continue
+	uci -q del_list firewall.$z.network=wwan
+	uci -q add_list firewall.$z.network=wwan
+done
+uci -q commit firewall
+exit 0

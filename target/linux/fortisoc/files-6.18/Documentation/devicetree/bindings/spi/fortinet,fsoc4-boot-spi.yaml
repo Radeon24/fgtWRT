@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/spi/fortinet,fsoc4-boot-spi.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Fortinet FortiSOC4 boot flash controller
+
+maintainers:
+  - Radeon24 <Radeon24@users.noreply.github.com>
+
+description: |
+  The Fortinet FortiSOC4 reaches the SPI NOR flash that holds its boot
+  loader and factory data through a command port driven one byte at a
+  time, the port of the FortiSOC3. Its chip select reaches the flash,
+  or, on the FortiGate 80F, a TPM when a GPIO line routes it there.
+
+  This description is for read accesses to that flash only: the node
+  covers the registers of the port, up to its status register. The size
+  of the flash is read from the flash, never taken from the device tree;
+  every partition of the flash is expected to be read-only.
+
+allOf:
+  - $ref: spi-controller.yaml#
+
+properties:
+  compatible:
+    const: fortinet,fsoc4-boot-spi
+
+  reg:
+    maxItems: 1
+
+  fortinet,tpm-select-gpios:
+    maxItems: 1
+    description: |
+      Line that routes the chip select of the port to a TPM (chip
+      select 1, tcg,tpm_tis-spi) instead of the flash. It must be found
+      an output driven low; the driver drives it high for the length of
+      a TPM message only, after proving at probe that a frame sent with
+      it high does not reach the flash. Without it the controller has a
+      single chip select and no regular SPI transfers. The TPM is not
+      left without persistent effect: startup and shutdown (clear)
+      update the state it keeps itself.
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    spi@fd300000 {
+        compatible = "fortinet,fsoc4-boot-spi";
+        reg = <0xfd300000 0x1c>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        flash@0 {
+            compatible = "jedec,spi-nor";
+            reg = <0>;
+            spi-max-frequency = <50000000>;
+
+            partitions {
+                compatible = "fixed-partitions";
+                #address-cells = <1>;
+                #size-cells = <1>;
+
+                partition@0 {
+                    label = "uboot";
+                    reg = <0x0 0x200000>;
+                    read-only;
+                };
+            };
+        };
+    };

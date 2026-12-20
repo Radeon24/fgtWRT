@@ -1,0 +1,89 @@
+{
+	"section": "usb_host",
+	"title": "USB host controller",
+	"module": "xhci_fsoc4",
+	"kmod": "xhci-fsoc4",
+	"params": [
+		{
+			"name": "recover",
+			"type": "uint",
+			"default": 2,
+			"apply": "live",
+			"level": "basic",
+			"min": 0,
+			"max": 100,
+			"desc": "Times in a row the controller is recreated after an error or an interrupt storm, a recreation more than 10 min old not counted (0: removed at the first one)"
+		},
+		{
+			"name": "stall_irqs",
+			"type": "uint",
+			"default": 1000,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 1000000,
+			"zero": true,
+			"desc": "Interrupts without event within stall_ms that make a storm (0: no guard)"
+		},
+		{
+			"name": "stall_ms",
+			"type": "uint",
+			"default": 1000,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 60000,
+			"desc": "Window of stall_irqs (ms)"
+		},
+		{
+			"name": "setup",
+			"type": "uint",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Enable the controller (0: read and log the system manager only)"
+		},
+		{
+			"name": "inten",
+			"type": "uint",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Enable the interrupt of the controller once it is bound"
+		},
+		{
+			"name": "probe_reset",
+			"type": "uint",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Halt and reset a controller left running by the boot loader"
+		},
+		{
+			"name": "shutdown_reset",
+			"type": "uint",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Halt and reset the controller at shutdown"
+		},
+		{
+			"name": "panic_halt",
+			"type": "uint",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Halt and reset the controller on a panic"
+		}
+	]
+}

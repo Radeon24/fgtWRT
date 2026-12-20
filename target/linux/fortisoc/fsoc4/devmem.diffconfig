@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Test units only, never a released image: /dev/mem (with STRICT_DEVMEM and IO_STRICT_DEVMEM of config-6.18)
+# and the read-only devmem applet of BusyBox, to read registers by hand. /dev/mem reaches the registers that no
+# driver claims (the random number generator and the GPIO block share the window of the network processor), so
+# root can go around the write windows of the eMMC and the read-only port of the boot flash with it.
+# fwf40f-test.diffconfig already has these lines. Append to a set, then make defconfig:
+#   cat target/linux/fortisoc/fsoc4/fwf40f-prod.diffconfig target/linux/fortisoc/fsoc4/fg40f.diffconfig \
+#       target/linux/fortisoc/fsoc4/devmem.diffconfig > .config && make defconfig
+CONFIG_BUSYBOX_CUSTOM=y
+CONFIG_BUSYBOX_CONFIG_DEVMEM=y
+CONFIG_BUSYBOX_CONFIG_FEATURE_DEVMEM_READ_ONLY=y
+CONFIG_KERNEL_DEVMEM=y

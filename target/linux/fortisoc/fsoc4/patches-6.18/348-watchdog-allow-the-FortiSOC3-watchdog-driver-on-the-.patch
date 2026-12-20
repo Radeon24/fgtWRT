@@ -1,0 +1,20 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] watchdog: allow the FortiSOC3 watchdog driver on the FortiSOC4
+
+The FortiSOC4 keeps the watchdog block of the FortiSOC3, same
+registers; its restart register is elsewhere, so the driver never
+touches the system manager there (fortinet,fsoc4-wdt).
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -550,7 +550,7 @@
+ 
+ config FSOC3_WATCHDOG
+ 	tristate "Fortinet FortiSOC3 watchdog"
+-	depends on ARCH_FSOC3 || COMPILE_TEST
++	depends on ARCH_FSOC3 || ARCH_FSOC4 || COMPILE_TEST
+ 	depends on OF && HAS_IOMEM
+ 	select WATCHDOG_CORE
+ 	select MFD_SYSCON

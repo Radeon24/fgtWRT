@@ -759,6 +759,23 @@ static int fnp6l_pcs_init(struct fnp6l *np, unsigned int port)
 	return 0;
 }
 
+/*
+ * A port stopped no longer receives: the receive enables set by
+ * fnp6l_mac_init (set again at the next open) turned off, so that the
+ * offloaded flows still held for it (the flow table tears them down
+ * after NETDEV_DOWN) switch nothing it receives, whatever its PHY (fixed
+ * link of the conduit, a PHY without suspend). Transmit left as it is.
+ */
+static void fnp6l_mac_rx_off(struct fnp6l *np, unsigned int port)
+{
+	u32 rx = fnp6l_rd(np, NP6L_MAC(port) + NP6L_MAC_RX_CTRL);
+
+	rx &= ~NP6L_MAC_RX_CTRL_EN;
+	if (port < 2)
+		rx &= ~BIT(31);	/* receive enable of the RGMII ports */
+	fnp6l_wr(np, NP6L_MAC(port) + NP6L_MAC_RX_CTRL, rx);
+}
+
 /* RX/TX control and maximum length of the MAC of one port */
 static void fnp6l_mac_init(struct fnp6l *np, unsigned int port)
 {
@@ -1306,6 +1323,10 @@ static void fnp6l_rx_deliver(struct fnp6l *np, struct fnp6l_vec *v,
 				DEV_STATS_ADD(ip->ndev, rx_bytes, skb->len);
 				v->rx_pkts++;
 				netif_receive_skb(skb);
+			} else {
+				/* the reference of @x is dropped already */
+				DEV_STATS_INC(ip->ndev, rx_dropped);
+				dev_kfree_skb_any(skb);
 			}
 			return;
 		}
@@ -2048,6 +2069,7 @@ static int fnp6l_stop(struct net_device *ndev)
 	 */
 	if (of_phy_is_fixed_link(p->dn))
 		of_phy_deregister_fixed_link(p->dn);
+	fnp6l_mac_rx_off(p->np, p->link - 1);
 	return 0;
 }
 
@@ -6323,8 +6345,8 @@ static void fnp6l_ft_fdb_work(struct work_struct *work)
 			nf_flow_table_cleanup(udev);
 			np->ft_fdb_moves++;
 		}
-		dev_info(np->dev, "ft: bridge: station moved or forgotten, flows through LIFs %#lx torn down\n",
-			 old);
+		dev_info_ratelimited(np->dev, "ft: bridge: station moved or forgotten, flows through LIFs %#lx torn down\n",
+				     old);
 	}
 	rtnl_unlock();
 

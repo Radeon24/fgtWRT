@@ -1,0 +1,133 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: count the counter reads of the flows in hardware
+
+The counts of /proc/net/nf_flowtable are the work items in flight, not
+those run. Per-CPU counters, summed in debugfs nf_flow_stats, tell the
+counter reads made and the calls they cost: stats work items run, driver
+callbacks called by them, calls of a reply direction answered by the
+original one (stats_both), reads left for later by
+nf_flow_stats_interval and reads made within the interval as the timeout
+of the flow is near. Counters only grow; read them by difference.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -4,6 +4,9 @@
+ #include <linux/netfilter.h>
+ #include <linux/rhashtable.h>
+ #include <linux/netdevice.h>
++#include <linux/debugfs.h>
++#include <linux/percpu.h>
++#include <linux/seq_file.h>
+ #include <linux/tc_act/tc_csum.h>
+ #include <net/flow_offload.h>
+ #include <net/xfrm.h>
+@@ -95,6 +98,22 @@
+ MODULE_PARM_DESC(nf_flow_stats_interval,
+ 		 "Seconds between two counter reads of a flow in hardware (1 to 3600)");
+ 
++/* Counter reads, per CPU (debugfs nf_flow_stats, the sums; only grow):
++ * stats works run, driver callbacks called by them, calls of a reply
++ * direction left to the original one (stats_both), reads left for later
++ * (nf_flow_stats_interval) and reads made inside the interval as the
++ * timeout of the flow is near.
++ */
++struct nf_flow_stats_cpu {
++	unsigned long works;
++	unsigned long calls;
++	unsigned long reply_skipped;
++	unsigned long later;
++	unsigned long near;
++};
++static DEFINE_PER_CPU(struct nf_flow_stats_cpu, nf_flow_stats_pcpu);
++static struct dentry *nf_flow_stats_file;
++
+ struct flow_offload_work {
+ 	struct list_head	list;
+ 	enum flow_cls_command	cmd;
+@@ -1108,8 +1127,12 @@
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
+ 		/* answered with the original direction */
+ 		if (cmd == FLOW_CLS_STATS && block_cb->stats_both &&
+-		    dir == FLOW_OFFLOAD_DIR_REPLY)
++		    dir == FLOW_OFFLOAD_DIR_REPLY) {
++			this_cpu_inc(nf_flow_stats_pcpu.reply_skipped);
+ 			continue;
++		}
++		if (cmd == FLOW_CLS_STATS)
++			this_cpu_inc(nf_flow_stats_pcpu.calls);
+ 		err = block_cb->cb(TC_SETUP_CLSFLOWER, &cls_flow,
+ 				   block_cb->cb_priv);
+ 		if (err < 0)
+@@ -1240,6 +1263,7 @@
+ 	struct flow_stats stats[FLOW_OFFLOAD_DIR_MAX] = {}, both = {};
+ 	u64 lastused;
+ 
++	this_cpu_inc(nf_flow_stats_pcpu.works);
+ 	flow_offload_tuple_stats(offload, FLOW_OFFLOAD_DIR_ORIGINAL, &stats[0],
+ 				 &both);
+ 	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags)) {
+@@ -1387,17 +1411,43 @@
+ 	if ((delta >= (9 * flow_offload_get_timeout(flow)) / 10))
+ 		return;
+ 	if (nf_flow_stats_later(delta, flow->stats_last,
+-				now - flow->stats_last, iv))
++				now - flow->stats_last, iv)) {
++		this_cpu_inc(nf_flow_stats_pcpu.later);
+ 		return;
++	}
+ 
+ 	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_STATS);
+ 	if (!offload)
+ 		return;
+ 
++	if (nf_flow_stats_later(S32_MAX, flow->stats_last,
++				now - flow->stats_last, iv))
++		this_cpu_inc(nf_flow_stats_pcpu.near);
+ 	flow->stats_last = now;
+ 	flow_offload_queue_work(offload);
+ }
+ 
++static int nf_flow_stats_show(struct seq_file *m, void *v)
++{
++	unsigned long works = 0, calls = 0, skipped = 0, later = 0, near = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct nf_flow_stats_cpu *c = per_cpu_ptr(&nf_flow_stats_pcpu, cpu);
++
++		works += READ_ONCE(c->works);
++		calls += READ_ONCE(c->calls);
++		skipped += READ_ONCE(c->reply_skipped);
++		later += READ_ONCE(c->later);
++		near += READ_ONCE(c->near);
++	}
++	seq_printf(m, "interval %u works %lu calls %lu reply_skipped %lu later %lu near %lu\n",
++		   READ_ONCE(nf_flow_stats_interval), works, calls, skipped,
++		   later, near);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(nf_flow_stats);
++
+ void nf_flow_table_offload_flush_cleanup(struct nf_flowtable *flowtable)
+ {
+ 	if (nf_flowtable_hw_offload(flowtable)) {
+@@ -1544,6 +1594,8 @@
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_stats_wq;
+ 
++	nf_flow_stats_file = debugfs_create_file("nf_flow_stats", 0400, NULL,
++						 NULL, &nf_flow_stats_fops);
+ 	kernel_param_lock(THIS_MODULE);
+ 	nf_flow_offload_wq_live = true;
+ 	nf_flow_offload_max_active_apply(offload_max_active);
+@@ -1560,6 +1612,7 @@
+ 
+ void nf_flow_table_offload_exit(void)
+ {
++	debugfs_remove(nf_flow_stats_file);
+ 	kernel_param_lock(THIS_MODULE);
+ 	nf_flow_offload_wq_live = false;
+ 	kernel_param_unlock(THIS_MODULE);

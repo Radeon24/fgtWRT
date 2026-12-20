@@ -5,6 +5,11 @@ fortinet,fg60d fg60d
 fortinet,fg90d fg90d
 fortinet,fg60e fg60e
 fortinet,fg100d fg100d
+fortinet,fg40f fg40f
+fortinet,fwf40f fwf40f
+fortinet,fwf40f-3g4g fwf40f-3g4g
+fortinet,fgt40f-3g4g fgt40f-3g4g
+fortinet,fg80f fg80f
 # x86 boards without DMI tables are "generic": PCI fingerprint instead.
 # FortiGate 100D: ICH8M LPC bridge (8086:2815) and BCM53314 switch
 # (14e4:c314), when no preinit script of the target named the board

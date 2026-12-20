@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fgtwrt-base
-PKG_RELEASE:=6
+PKG_RELEASE:=9
 
 PKG_LICENSE:=GPL-2.0-only
 
@@ -13,7 +13,7 @@ define Package/fgtwrt-base
   SECTION:=utils
   CATEGORY:=Base system
   TITLE:=FortiGate board detection, capabilities and settings service
-  DEPENDS:=@(TARGET_fortisoc||TARGET_x86) +jsonfilter
+  DEPENDS:=@(TARGET_fortisoc||TARGET_x86) +jsonfilter +ucode +ucode-mod-fs +ucode-mod-uci
   PKGARCH:=all
 endef
 
@@ -26,7 +26,11 @@ define Package/fgtwrt-base/description
  The "default" fan profile leaves the chip as the firmware set it; the
  other profiles are undone when the service stops. The USB modes need
  the usbgadget-acm or usbgadget-ncm package and a kernel with the gadget
- support of the board.
+ support of the board. Driver parameters: the options of a section of
+ /etc/config/fgtwrt named after a catalog of /usr/share/fgtwrt/params/
+ override the defaults of the image, written at once when the driver
+ takes them at run time, else at the next boot (block of
+ /etc/modules.conf); no section, no change.
 endef
 
 define Package/fgtwrt-base/conffiles
@@ -47,6 +51,11 @@ define Package/fgtwrt-base/install
 	$(INSTALL_BIN) ./files/usr/sbin/fgtwrt-fan $(1)/usr/sbin/
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_BIN) ./files/usr/libexec/fgtwrt-usb-console $(1)/usr/libexec/
+	$(INSTALL_BIN) ./files/usr/libexec/fgtwrt-params $(1)/usr/libexec/
+	$(INSTALL_DIR) $(1)/usr/share/ucode/fgtwrt
+	$(INSTALL_DATA) ./files/usr/share/ucode/fgtwrt/params.uc $(1)/usr/share/ucode/fgtwrt/
+	$(INSTALL_DIR) $(1)/usr/share/fgtwrt/params
+	$(INSTALL_DATA) ./files/usr/share/fgtwrt/params/*.json $(1)/usr/share/fgtwrt/params/
 	$(INSTALL_DIR) $(1)/usr/share/fgtwrt/models
 	$(INSTALL_DATA) ./files/usr/share/fgtwrt/boards $(1)/usr/share/fgtwrt/
 	$(INSTALL_DATA) ./files/usr/share/fgtwrt/models/*.json $(1)/usr/share/fgtwrt/models/

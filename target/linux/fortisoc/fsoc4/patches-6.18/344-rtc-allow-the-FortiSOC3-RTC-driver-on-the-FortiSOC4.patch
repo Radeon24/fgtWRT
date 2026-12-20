@@ -1,0 +1,18 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] rtc: allow the FortiSOC3 RTC driver on the FortiSOC4
+
+The FortiSOC4 keeps the internal RTC of the FortiSOC3, same registers.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1708,7 +1708,7 @@
+ 
+ config RTC_DRV_FSOC3
+ 	bool "Fortinet FortiSOC3 internal RTC (read-only)"
+-	depends on OF && HAS_IOMEM && (ARCH_FSOC3 || COMPILE_TEST)
++	depends on OF && HAS_IOMEM && (ARCH_FSOC3 || ARCH_FSOC4 || COMPILE_TEST)
+ 	help
+ 	  Read-only driver for the internal RTC of the Fortinet FortiSOC3
+ 	  (FortiGate 60E/100E): the time is read, never set.

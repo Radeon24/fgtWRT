@@ -1,0 +1,21 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] net: give NET_DEVLINK a prompt for the NP6XLite module
+
+NET_DEVLINK is only selected by in-tree drivers; the NP6XLite driver is
+built out of tree (package/kernel/fortinet), whose KCONFIG line can only
+set a symbol that has a prompt. Same form as the PAGE_POOL prompt of
+generic/hack-6.18/251-kconfig.patch.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -497,7 +497,7 @@ config NET_SOCK_MSG
+ 	  with the help of BPF programs.
+ 
+ config NET_DEVLINK
+-	bool
++	bool "Network device configuration interface (devlink)"
+ 	default n
+ 
+ config PAGE_POOL

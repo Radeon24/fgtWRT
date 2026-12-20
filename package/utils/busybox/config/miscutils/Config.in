@@ -335,6 +335,13 @@ config BUSYBOX_CONFIG_DEVMEM
 	help
 	devmem is a small program that reads and writes from physical
 	memory using /dev/mem.
+config BUSYBOX_CONFIG_FEATURE_DEVMEM_READ_ONLY
+	bool "Read only: refuse a value to write"
+	default BUSYBOX_DEFAULT_FEATURE_DEVMEM_READ_ONLY
+	depends on BUSYBOX_CONFIG_DEVMEM
+	help
+	devmem only reads: a VALUE argument is refused and /dev/mem
+	is never opened for writing.
 config BUSYBOX_CONFIG_FBSPLASH
 	bool "fbsplash (26 kb)"
 	default BUSYBOX_DEFAULT_FBSPLASH

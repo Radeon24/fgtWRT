@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Fortinet FortiGate 40F: FortiSOC4, 2 GiB of RAM (the top 64 MiB are not
+ * given to the kernel), eMMC. Boot from RAM: console, eMMC and boot flash
+ * read-only; I2C buses read-only (driver guard), watchdog module and
+ * xHCI glue loaded at boot; front panel LEDs and reset button.
+ */
+
+/dts-v1/;
+
+#include "fsoc4.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/*
+ * Two variants, chosen by the preprocessor flags of the image build
+ * (make DTS_CPPFLAGS=..., see fsoc4.mk):
+ *   (none)           the default, FG40F_PERSIST: the write windows of the
+ *                    installer (sector 0 and partition 2, once armed),
+ *                    the persistent window and the rootfs_data node of
+ *                    the overlay (installed image); -DFG40F_PERSIST
+ *                    gives the same device tree
+ *   -DFG40F_STRICT   eMMC guard strictly read-only: no write window, no
+ *                    rootfs_data node; the system runs from RAM (phase 0,
+ *                    warm reboot tests, test images booted with [R])
+ *
+ * FG40F_P2_START: start of partition 2 of the eMMC (the slot of image 1,
+ * 524 288 sectors), in 512-byte sectors, read under an image without it
+ * (/sys/block/mmcblk0/mmcblk0p2/start: 786440, the value of the 60E). The
+ * same value is FGT40F_SLOT_LBA in base-files/lib/upgrade/platform.sh.
+ */
+#ifndef FG40F_STRICT
+#define FG40F_P2_START 786440
+#ifndef FG40F_PERSIST
+#define FG40F_PERSIST
+#endif
+#endif
+
+#if defined(FG40F_PERSIST) && !defined(FG40F_P2_START)
+#error "FG40F_PERSIST without FG40F_P2_START (FG40F_STRICT set?)"
+#endif
+
+#ifdef FG40F_P2_START
+#if ((FG40F_P2_START) % 8) != 0
+#error "FG40F_P2_START: not a multiple of 8 sectors (4 KiB pages of rootfs_data)"
+#endif
+#if (FG40F_P2_START) < 1 || (FG40F_P2_START) + 524288 > 7471104
+#error "FG40F_P2_START: partition 2 out of the eMMC (7 471 104 sectors)"
+#endif
+#endif
+
+/*
+ * FG40F_CONTAINER_SECTORS: size of the container at the head of the slot
+ * (FORTIGATE_CONTAINER_SECTORS of the device in fsoc4.mk, which must give
+ * the same value), one of two geometries: 65528 sectors (32 764 KiB, the
+ * default), rootfs_data from sector L2 + 65536, or 32760
+ * sectors (16 380 KiB, the images up to an earlier image), rootfs_data from sector
+ * L2 + 32768; rootfs_data starts on the first 4 KiB page after the
+ * container and ends with the slot. The installer (platform.sh) admits
+ * these two geometries only.
+ */
+#ifndef FG40F_CONTAINER_SECTORS
+#define FG40F_CONTAINER_SECTORS 65528
+#endif
+#if (FG40F_CONTAINER_SECTORS) == 32760
+#define FG40F_RD_OFS 32768
+#elif (FG40F_CONTAINER_SECTORS) == 65528
+#define FG40F_RD_OFS 65536
+#else
+#error "FG40F_CONTAINER_SECTORS: neither 32760 nor 65528 sectors"
+#endif
+#define FG40F_RD_SECTORS (524288 - (FG40F_RD_OFS))
+
+/ {
+	model = "Fortinet FortiGate 40F";
+	compatible = "fortinet,fg40f", "fortinet,fsoc4";
+
+	aliases {
+		led-boot = &led_status_green;
+		led-failsafe = &led_status_orange;
+		led-running = &led_status_green;
+		led-upgrade = &led_status_orange;
+	};
+
+	chosen {
+		stdout-path = "serial0:9600n8";
+	};
+
+	/*
+	 * Reset button: line 4 of the GPIO block, low while pressed, read
+	 * only (polled, no interrupt known). Under the stock firmware a press
+	 * starts its factory reset: press it under OpenWrt only.
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * Lines 0-3 and 6 of the GPIO block (fortinet,output-lines). The
+	 * speed and link LEDs of the ports are the LED pins of their PHYs,
+	 * driven by the network driver, apart from the orange half of the
+	 * wan speed LED (100 Mbit/s): the wan PHY has no free LED pin for it.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_status_green: led-status-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+
+		led_status_orange: led-status-orange {
+			color = <LED_COLOR_ID_ORANGE>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-ha-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ha";
+			gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-ha-orange {
+			color = <LED_COLOR_ID_ORANGE>;
+			function = "ha";
+			gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-wan-speed-orange {
+			color = <LED_COLOR_ID_ORANGE>;
+			function = LED_FUNCTION_SPEED_WAN;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
+#ifdef FG40F_PERSIST
+	/*
+	 * Writable file system of the slot of image 1, on the eMMC, for user
+	 * space: the rest of partition 2 after the container (sectors
+	 * L2 + R to L2 + 524287, L2 = FG40F_P2_START, R = FG40F_RD_OFS)
+	 */
+	rootfs-data {
+		compatible = "fortinet,disk-rootfs-data";
+		fortinet,disk-sectors = /bits/ 64 <7471104>;
+		fortinet,rootfs-data = <((FG40F_P2_START) + FG40F_RD_OFS) FG40F_RD_SECTORS>;
+	};
+#endif
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x76000000>;
+	};
+
+	/*
+	 * DDR window of the network processor (session tables, counters):
+	 * the 160 MiB above the memory given to Linux, as on the FortiSOC3;
+	 * the stock device tree leaves it 64 MiB, from 0x7c000000. Also kept
+	 * out of the kernel mapping should the boot loader rewrite the memory
+	 * node.
+	 */
+	reserved-memory {
+		np-ddr@76000000 {
+			reg = <0x0 0x76000000 0x0 0x0a000000>;
+			no-map;
+		};
+	};
+
+	/* Rate not known yet: the FortiSOC3 value, at most 100 MHz expected. */
+	sdhi_clk: clock-sdhi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <90909090>;
+	};
+};
+
+/*
+ * Second UART: its connector on the board is not known, enabled so that
+ * it can be found; nothing is attached to it.
+ */
+&uart1 {
+	status = "okay";
+};
+
+/*
+ * PCF8563 named by the stock device tree on the second I2C bus; its
+ * footprint is empty on the boards seen. Described for reference only and
+ * kept disabled: the probe of rtc-pcf8563 writes the timer control and
+ * the second status registers of the part, which is battery backed.
+ */
+/* Read-only buses: the driver refuses any write by default. */
+&i2c0 {
+	status = "okay";
+};
+
+&i2c1 {
+	status = "okay";
+
+	rtc@51 {
+		compatible = "nxp,pcf8563";
+		reg = <0x51>;
+		status = "disabled";
+	};
+};
+
+/*
+ * GPIO block of the NP6XLite, inside the register window that the network
+ * driver owns: the GPIO driver maps it without claiming it, and writes set
+ * or clear registers only (one bit per write). Lines 0-4 and 6 only: STATUS
+ * green and orange (0, 1), HA green and orange (2, 3), the reset button (4,
+ * input, read only), the orange wan speed LED (6, low = lit); the others
+ * belong to the network driver (PHY resets) or are not known. Only the
+ * LED lines may be driven (fortinet,output-lines), and they are outputs
+ * already when Linux starts.
+ */
+&gpio0 {
+	status = "okay";
+	gpio-reserved-ranges = <5 1>, <7 25>;
+	fortinet,output-lines = <0x4f>;
+};
+
+/*
+ * fsoc3-wdt is a module loaded at boot; procd arms the watchdog as soon
+ * as /dev/watchdog exists.
+ */
+&wdt {
+	status = "okay";
+};
+
+/*
+ * xhci-fsoc4 is a module loaded at boot after xhci-plat-hcd (it writes the
+ * system manager, then INTEN.XHC of the host glue).
+ */
+&usb_glue {
+	status = "okay";
+};
+
+&{/soc} {
+	/*
+	 * NP6XLite network processor: the 1 MiB register window, and a view of
+	 * the system controller (PHY reset sequence only, mapped without
+	 * claiming the syscon region). Host queues polled:
+	 * their interrupts hif0..3 (SPI 48-51, one per host receive queue)
+	 * and the error line of the queues (SPI 52), rising edge as the stock
+	 * driver requests them, used by the driver under rx_irq only.
+	 * Minimal host interface driver (fortinet-np6xlite): not autoloaded;
+	 * the test setup loads it by hand (stage=0 read-only, stage=1 interfaces).
+	 */
+	np: ethernet@f5000000 {
+		compatible = "fortinet,fsoc4-np6xlite";
+		/* NP register window, and the system-controller registers of
+		 * the PHY reset (0xfc000300, 0x330, 0x340; 0x400 not used) */
+		reg = <0x0 0xf5000000 0x0 0x100000>,
+		      <0x0 0xfc000300 0x0 0x200>;
+		/* base MAC address of the board; port n = base + n (wan 0,
+		 * lan1 1, lan2 2, lan3 3, a 4), as the stock firmware */
+		nvmem-cells = <&macaddr_uboot_1fd880 0>;
+		nvmem-cell-names = "mac-address";
+		interrupts = <GIC_SPI 48 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 49 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 50 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 51 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 52 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "hif0", "hif1", "hif2", "hif3", "err";
+		/*
+		 * The host queues snoop the CPU caches through the CCI-500, as
+		 * the stock firmware treats them (cached rings, no cache
+		 * maintenance per packet): no clean or invalidate around the
+		 * buffers mapped for the host queues.
+		 */
+		dma-coherent;
+	};
+
+	/*
+	 * Random number generator of the NP6XLite (fsoc4-trng, a module
+	 * loaded by hand, stage parameter): its 16 registers inside the
+	 * window of the network driver, mapped without claiming it, and the
+	 * clock gate status words of the crypto block of the NP, read only.
+	 */
+	trng@f501f980 {
+		compatible = "fortinet,fsoc4-trng";
+		reg = <0x0 0xf501f980 0x0 0x80>,
+		      <0x0 0xf501e000 0x0 0x18>;
+	};
+
+	/*
+	 * eMMC controller, same family as on the FortiSOC3: PIO only, 4-bit
+	 * bus, slow clock whatever the source rate, no SD/SDIO probing,
+	 * read-only (core guard: read commands only, apart from the write
+	 * windows below, without FG40F_STRICT).
+	 */
+	mmc@f3010000 {
+		compatible = "fortinet,fsoc4-sdhi", "fortinet,fsoc3-sdhi";
+		reg = <0x0 0xf3010000 0x0 0x2000>;
+		interrupts = <GIC_SPI 148 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sdhi_clk>;
+		bus-width = <4>;
+		max-frequency = <12500000>;
+		non-removable;
+		no-sdio;
+		no-sd;
+		fortinet,force-ro;
+		fortinet,sysmgr = <&sysmgr>;
+#ifdef FG40F_P2_START
+		/*
+		 * As on the 60E. Writes the installer may make once armed:
+		 * sector 0, where only the name and build number of image 1
+		 * and the active flags of partitions 1 and 2 may change (layout
+		 * of the 60E, to be checked on this board in phase 0), and
+		 * partition 2, the slot of image 1 (sectors L2 to L2 + 524287).
+		 * With FG40F_PERSIST, open without arming: the writable file
+		 * system of that slot (rootfs_data, sectors L2 + R to
+		 * L2 + 524287, R = FG40F_RD_OFS, after the boot image at sectors
+		 * L2 to L2 + FG40F_CONTAINER_SECTORS - 1), aligned on the 4 KiB
+		 * pages of the page cache of the disk, through which its loop
+		 * device writes; the last 8 sectors before L2 + R stay unused.
+		 */
+		fortinet,write-windows = <0 1>, <(FG40F_P2_START) 524288>;
+		fortinet,sector0-bytes = <0x30 32>, <0x12c 4>, <0x1be 1>, <0x1ce 1>;
+#ifdef FG40F_PERSIST
+		fortinet,persistent-windows = <((FG40F_P2_START) + FG40F_RD_OFS) FG40F_RD_SECTORS>;
+#endif
+#endif
+	};
+};
+
+/*
+ * Boot flash: its size is read from the flash (identification, SFDP), the
+ * part named by the stock device tree is not the one on the board. One
+ * partition, the boot loader area of the stock firmware, read-only; the
+ * controller only runs reads anyway.
+ */
+&boot_spi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "uboot";
+				reg = <0x0 0x200000>;
+				read-only;
+
+				/*
+				 * Base MAC address of the board, 6 bytes in the
+				 * factory block of the boot loader area: the
+				 * other addresses are derived from it by an
+				 * offset: the network processor node takes it
+				 * with offset 0 and its driver gives port n the
+				 * base + n, the offsets of the stock firmware.
+				 */
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					macaddr_uboot_1fd880: macaddr@1fd880 {
+						compatible = "mac-base";
+						reg = <0x1fd880 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+		};
+	};
+};

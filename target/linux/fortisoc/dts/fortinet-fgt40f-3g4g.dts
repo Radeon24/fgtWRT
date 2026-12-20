@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Fortinet FortiGate 40F-3G4G: the FortiGate 40F board (fortinet-fg40f.dts,
+ * whose two variants apply here too: none, the same as FG40F_PERSIST, for
+ * the installed image, FG40F_STRICT for images booted from RAM), plus an
+ * LTE modem (Sierra Wireless EM7565, M.2) on USB. No radio on this
+ * variant: the PCIe root complex stays unused and PERST# (line 8) stays
+ * reserved. The stock device tree of this model is not available; it is
+ * assumed to be the one of the FortiGate 40F, as on the FortiWiFi 40F-3G4G:
+ * the modem is found on its bus, its control lines are lines of the GPIO
+ * block of the network processor.
+ *
+ * Not surveyed on this model yet: the start of partition 2 and the size of
+ * the eMMC (FG40F_P2_START, fortinet,disk-sectors), surveyed on a FortiGate
+ * 40F of the same board.
+ *
+ * Container of 32 MiB (65 528 sectors, FORTIGATE_CONTAINER_SECTORS of the
+ * device in fsoc4.mk): rootfs_data from sector L2 + 65536 of the eMMC.
+ */
+
+#define FG40F_CONTAINER_SECTORS 65528
+#include "fortinet-fg40f.dts"
+
+/ {
+	model = "Fortinet FortiGate 40F-3G4G";
+	compatible = "fortinet,fgt40f-3g4g", "fortinet,fg40f", "fortinet,fsoc4";
+
+	/*
+	 * Power, reset and radio disable lines of the modem, exported to user
+	 * space under their names (/sys/class/gpio/<name>). Each one is
+	 * requested at the level the boot loader leaves on this board: modem
+	 * off, held in reset, radio disabled. The LTE script turns it on
+	 * (power, reset released, then radio enabled) and off (radio disabled
+	 * first); its init script runs it at boot when the wwan interface
+	 * comes up at boot.
+	 *   13 power of the modem, high = on
+	 *   22 reset of the modem, high = held in reset (a 3 s pulse restarts
+	 *      it)
+	 *   23 W_DISABLE# of the M.2 slot, through an inverter: high = radio
+	 *      disabled, low = radio enabled
+	 * Line 17 drives the 3G/4G LED (leds-lte below). Line 16, the other
+	 * line of that pair, is not established and stays reserved: never
+	 * driven. Line 5 (an input, a SIM card detect suspected) is read only.
+	 */
+	gpio-export {
+		compatible = "gpio-export";
+
+		lte-power {
+			gpio-export,name = "lte-power";
+			gpio-export,output = <0>;
+			gpios = <&gpio0 13 GPIO_ACTIVE_HIGH>;
+		};
+
+		lte-reset {
+			gpio-export,name = "lte-reset";
+			gpio-export,output = <1>;
+			gpios = <&gpio0 22 GPIO_ACTIVE_HIGH>;
+		};
+
+		lte-wdisable {
+			gpio-export,name = "lte-wdisable";
+			gpio-export,output = <1>;
+			gpios = <&gpio0 23 GPIO_ACTIVE_HIGH>;
+		};
+
+		/*
+		 * Lines 10 and 12: outputs, both high as the boot loader
+		 * leaves them; their role is not established. Exported at that
+		 * same level, so that nothing is written at boot.
+		 */
+		led-line10 {
+			gpio-export,name = "led-line10";
+			gpio-export,output = <1>;
+			gpios = <&gpio0 10 GPIO_ACTIVE_HIGH>;
+		};
+
+		led-line12 {
+			gpio-export,name = "led-line12";
+			gpio-export,output = <1>;
+			gpios = <&gpio0 12 GPIO_ACTIVE_HIGH>;
+		};
+	};
+
+	/*
+	 * 3G/4G LED: line 17, low = lit (green). It is lit by the netdev
+	 * trigger of the modem interface (wwan0, link tx rx), so that it
+	 * shows the data session. Off at boot (line high).
+	 */
+	leds-lte {
+		compatible = "gpio-leds";
+
+		led-lte {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "lte";
+			gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+};
+
+/*
+ * Lines of the 40F (0-4, 6), plus the power, reset and W_DISABLE# of the
+ * modem (13, 22, 23), the lines 10 and 12 and the 3G/4G LED (17, low =
+ * lit). 5 (input, read only), 7-9 (PHY resets and PERST# of the unused
+ * PCIe slot), 11, 14-16, 18-21 and 24-31 stay reserved (16 included, never
+ * driven).
+ */
+&gpio0 {
+	gpio-reserved-ranges = <5 1>, <7 3>, <11 1>, <14 3>, <18 4>, <24 8>;
+	fortinet,output-lines = <0x00c2344f>;
+};

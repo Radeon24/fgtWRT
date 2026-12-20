@@ -1,0 +1,22 @@
+#!/usr/bin/ucode -S
+// SPDX-License-Identifier: GPL-2.0-only
+// fgtwrt-params apply   apply the driver parameters of /etc/config/fgtwrt
+//                       (messages on stderr; exit status 1 on an error)
+// fgtwrt-params status  state of every parameter, JSON
+'use strict';
+
+import { cursor } from 'uci';
+import * as params from 'fgtwrt.params';
+
+let cmd = ARGV[0];
+let c = cursor();
+c.load('fgtwrt');
+
+if (cmd == 'apply')
+	exit(params.apply(c) ? 1 : 0);
+else if (cmd == 'status')
+	printf('%.J\n', params.status(c));
+else {
+	warn('usage: fgtwrt-params apply|status\n');
+	exit(2);
+}

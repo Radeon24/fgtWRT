@@ -1,0 +1,61 @@
+{
+	"section": "watchdog",
+	"title": "Watchdog",
+	"module": "fsoc3_wdt",
+	"kmod": "fsoc3-wdt",
+	"params": [
+		{
+			"name": "on_expiry",
+			"type": "uint",
+			"default": 1,
+			"apply": "live",
+			"level": "basic",
+			"values": [
+				0,
+				1,
+				2
+			],
+			"desc": "On the first expiry of the watchdog: 0 log only, 1 restart at once, 2 panic"
+		},
+		{
+			"name": "timeout",
+			"type": "uint",
+			"default": 0,
+			"apply": "boot",
+			"level": "expert",
+			"min": 0,
+			"max": 4294967295,
+			"desc": "Timeout in seconds (0: from the device tree, else 30); fixed at boot"
+		},
+		{
+			"name": "nowayout",
+			"type": "bool",
+			"default": 0,
+			"apply": "boot",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "The watchdog cannot be stopped once started; fixed at boot"
+		},
+		{
+			"name": "allow_stop",
+			"type": "bool",
+			"default": 0,
+			"apply": "boot",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Stop the block when the watchdog is closed; fixed at boot"
+		},
+		{
+			"name": "restart_handler",
+			"type": "bool",
+			"default": 0,
+			"apply": "boot",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Restart the board through the watchdog block; fixed at boot"
+		}
+	]
+}

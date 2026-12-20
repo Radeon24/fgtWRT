@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2006 OpenWrt.org
+#
+# FortiGate x86: as the generic file, but INITRAMFS is set only when
+# the kernel command line describes no rootfs_data
+# (/lib/functions/fortigate.sh), with the same test as preinit.
+# INITRAMFS tells preinit and procd that the system runs from RAM for
+# good; with a rootfs_data, preinit mounts the persistent overlay and
+# procd then reports the real rootfs_type ("system board"). Whenever
+# the test cannot run, INITRAMFS is set as before: preinit checks the
+# command line again and mounts the overlay all the same.
+
+if mount -t proc proc /proc; then
+	sys=0
+	mount -t sysfs sysfs /sys && sys=1
+	. /lib/functions/fortigate.sh
+	fortigate_rootfs_data_value > /dev/null 2>&1
+	[ $? = 1 ] && export INITRAMFS=1
+	[ "$sys" = 1 ] && { umount /sys || umount -l /sys; }
+	umount /proc || umount -l /proc
+else
+	export INITRAMFS=1
+fi
+
+# switch to tmpfs to allow run daemons in jail on initramfs boot
+DIRS=$(echo *)
+NEW_ROOT=/new_root
+
+mkdir -p $NEW_ROOT
+mount -t tmpfs tmpfs $NEW_ROOT
+
+cp -pr $DIRS $NEW_ROOT
+
+exec switch_root $NEW_ROOT /sbin/init

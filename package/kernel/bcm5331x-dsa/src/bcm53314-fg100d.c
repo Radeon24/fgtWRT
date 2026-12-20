@@ -1835,6 +1835,32 @@ static int plan_trunk(struct bcm53314 *sw)
 	return plan_port_on(sw, PORT_TRUNK);
 }
 
+/* port VID <vid> on port <p> (port table <pt> as read), then VID 1 without it: it always has a VLAN */
+static int plan_leave_vid1(struct bcm53314 *sw, int p, u32 vid, const u32 *pt)
+{
+	u32 w[3];
+	int err;
+
+	memcpy(w, pt, sizeof(w));
+	ent_set(w, 19, 12, vid);
+	err = plan_write(sw, O_PORT_TAB, p, w, 0, 0, "port VID");
+	if (err)
+		return err;
+	err = shadow_get(sw, O_VLAN_TAB, VID_DEFAULT, w);
+	if (err)
+		return err;
+	ent_set(w, 0, 25, VT_PBM(w) & ~BIT(p));
+	err = plan_write(sw, O_VLAN_TAB, VID_DEFAULT, w, 0, 0, "VID 1 without the port");
+	if (err)
+		return err;
+	err = shadow_get(sw, O_EGR_VLAN, VID_DEFAULT, w);
+	if (err)
+		return err;
+	ent_set(w, 0, 25, EV_UT(w) & ~BIT(p));
+	ent_set(w, 25, 25, EV_PBM(w) & ~BIT(p));
+	return plan_write(sw, O_EGR_VLAN, VID_DEFAULT, w, 0, 0, "egress VID 1 without the port");
+}
+
 /* Step "isolate": one VLAN per listed front port, shared with the trunk only */
 static int plan_isolate(struct bcm53314 *sw)
 {
@@ -1897,9 +1923,11 @@ static int plan_isolate(struct bcm53314 *sw)
 			if (sw->iso_vid[q] == vid)
 				return -EINVAL;
 
-		err = plan_port_on(sw, p);
-		if (err)
-			return err;
+		/*
+		 * the MAC of the port enabled last (plan_port_on), once it is
+		 * in its own VLAN and out of VID 1: never a frame of it
+		 * switched in VID 1 with the other ports
+		 */
 		vlan_tab_build(w, mask);
 		err = plan_write(sw, O_VLAN_TAB, vid, w, 0, 0, "VLAN: front port + trunk");
 		if (err)
@@ -1909,27 +1937,12 @@ static int plan_isolate(struct bcm53314 *sw)
 				 "egress VLAN: front port untagged, trunk tagged");
 		if (err)
 			return err;
-		if (v0 == vid)
-			continue;
-		memcpy(w, pt, sizeof(w));
-		ent_set(w, 19, 12, vid);
-		err = plan_write(sw, O_PORT_TAB, p, w, 0, 0, "port VID");
-		if (err)
-			return err;
-		/* only then leave VID 1, so that the port always has a VLAN */
-		err = shadow_get(sw, O_VLAN_TAB, VID_DEFAULT, w);
-		if (err)
-			return err;
-		ent_set(w, 0, 25, VT_PBM(w) & ~BIT(p));
-		err = plan_write(sw, O_VLAN_TAB, VID_DEFAULT, w, 0, 0, "VID 1 without the port");
-		if (err)
-			return err;
-		err = shadow_get(sw, O_EGR_VLAN, VID_DEFAULT, w);
-		if (err)
-			return err;
-		ent_set(w, 0, 25, EV_UT(w) & ~BIT(p));
-		ent_set(w, 25, 25, EV_PBM(w) & ~BIT(p));
-		err = plan_write(sw, O_EGR_VLAN, VID_DEFAULT, w, 0, 0, "egress VID 1 without the port");
+		if (v0 != vid) {
+			err = plan_leave_vid1(sw, p, vid, pt);
+			if (err)
+				return err;
+		}
+		err = plan_port_on(sw, p);
 		if (err)
 			return err;
 	}

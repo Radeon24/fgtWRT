@@ -1551,6 +1551,13 @@ config KERNEL_DEVMEM
 	  The /dev/mem device is used to access areas of physical
 	  memory.
 
+config KERNEL_XFRM_STATISTICS
+	bool "Transformation statistics (/proc/net/xfrm_stat)"
+	default n
+	help
+	  Counters of the IPsec transformations (XfrmInNoStates,
+	  XfrmInTmplMismatch, XfrmOutError...) in /proc/net/xfrm_stat.
+
 config KERNEL_SQUASHFS_FRAGMENT_CACHE_SIZE
 	int "Number of squashfs fragments cached"
 	default 2 if (SMALL_FLASH && !LOW_MEMORY_FOOTPRINT)

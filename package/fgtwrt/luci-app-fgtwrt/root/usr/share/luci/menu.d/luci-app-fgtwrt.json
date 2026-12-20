@@ -41,5 +41,14 @@
 		"depends": {
 			"uci": { "fgtwrt": { "usb": "usb" } }
 		}
+	},
+
+	"admin/system/fgtwrt/drivers": {
+		"title": "Driver settings",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "fgtwrt/drivers"
+		}
 	}
 }

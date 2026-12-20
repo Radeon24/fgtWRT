@@ -6,7 +6,7 @@ include $(INCLUDE_DIR)/image.mk
 DEVICE_VARS += FORTIGATE_CMDLINE FORTIGATE_MODEL
 DEVICE_VARS += FORTIGATE_PART_LBA FORTIGATE_PART_SECTORS FORTIGATE_CONTAINER_DTB
 DEVICE_VARS += FORTIGATE_CONTAINER_SECTORS FORTIGATE_FLATKC_MAX
-DEVICE_VARS += FORTIGATE_INITRD_ADDR
+DEVICE_VARS += FORTIGATE_INITRD_ADDR FORTIGATE_FLATKC_END FORTIGATE_FLATKC_TAG
 
 FORTIGATE_EPOCH := $(if $(SOURCE_DATE_EPOCH),$(SOURCE_DATE_EPOCH),0)
 
@@ -83,14 +83,42 @@ define Build/fortigate-dtb-initrd
 	rm -f $@.dtb
 endef
 
+# The device tree of the container for an arm64 kernel: the one of the device
+# with room for the boot loader, and /chosen giving the ramdisk loaded at
+# FORTIGATE_INITRD_ADDR. The build fails if the kernel (load offset and
+# effective size of the header of the Image) would reach that address.
+define Build/fortigate-dtb-a64
+	[ -n "$(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE)" ] || { \
+		echo "$(DEVICE_NAME): a separate ramdisk is needed" >&2; exit 1; }
+	[ -n "$(CONFIG_TARGET_INITRAMFS_COMPRESSION_GZIP)" ] || { \
+		echo "rootfs.gz: the separate ramdisk must be gzip compressed" >&2; \
+		exit 1; }
+	[ -s $(fortigate-initrd) ] || { \
+		echo "$(fortigate-initrd): missing or empty" >&2; exit 1; }
+	addr=$$(($(FORTIGATE_INITRD_ADDR))); \
+	size=$$(stat -c %s $(fortigate-initrd)); \
+	{ $(LINUX_DIR)/scripts/dtc/dtc -q -I dtb -O dts \
+		$(KDIR)/image-$(firstword $(DEVICE_DTS)).dtb; \
+	  printf '/ { chosen { linux,initrd-start = <0x%x>; linux,initrd-end = <0x%x>; }; };\n' \
+		$$addr $$((addr + size)); \
+	} | $(LINUX_DIR)/scripts/dtc/dtc -q -I dts -O dtb -p 4096 -o $@.cdtb -
+	$(fortigate-rd32); \
+	end=$$(($$(rd32 $@ 8) + $$(rd32 $@ 16))); \
+	addr=$$(($(FORTIGATE_INITRD_ADDR))); \
+	printf "fortigate: kernel end 0x%x, initrd at 0x%x\n" $$end $$addr; \
+	[ $$end -le $$addr ] || { \
+		echo "the kernel would overwrite the initrd" >&2; \
+		rm -f $@.cdtb; exit 1; }
+endef
+
 # flatkc, the kernel file the boot loader runs: a 512-byte header followed
 # by a gzip stream (here the zImage with its DTB, which relocates and
 # inflates itself). Header, little endian, all zero but for:
 #
 #   0x000  55 aa aa 55   magic
-#   0x004  0x000000ce
+#   0x004  0x000000ce    (FORTIGATE_FLATKC_END)
 #   0x008  0x00000200    offset of the gzip stream
-#   0x00c  0x55aae517    tag
+#   0x00c  0x55aae517    tag (FORTIGATE_FLATKC_TAG)
 #   0x030  0x00100000    load address
 #   0x058  length        of the command line, terminator included
 #   0x05c  command line  terminated by "\n\0" (ignored by the kernel, which
@@ -107,9 +135,9 @@ define Build/fortigate-flatkc
 		len=$$(($$(printf "%s" "$$cmdline" | wc -c) + 2)); \
 		[ $$len -le 420 ] || { echo "command line too long" >&2; exit 1; }; \
 		$(call fortigate-le32,0x55aaaa55); \
-		$(call fortigate-le32,0xce); \
+		$(call fortigate-le32,$(or $(FORTIGATE_FLATKC_END),0xce)); \
 		$(call fortigate-le32,0x200); \
-		$(call fortigate-le32,0x55aae517); \
+		$(call fortigate-le32,$(or $(FORTIGATE_FLATKC_TAG),0x55aae517)); \
 		head -c 32 /dev/zero; \
 		$(call fortigate-le32,0x100000); \
 		head -c 36 /dev/zero; \
@@ -159,8 +187,9 @@ define Build/fortigate-container
 		cp $(fortigate-initrd) $@.root/rootfs.gz, \
 		$(STAGING_DIR_HOST)/bin/gzip -9 -n -c < /dev/null > $@.root/rootfs.gz)
 	$(if $(FORTIGATE_CONTAINER_DTB), \
+		if [ -s $@.cdtb ]; then mv $@.cdtb $@.root/devicetree.dtb; else \
 		cp $(KDIR)/image-$(firstword $(DEVICE_DTS)).dtb \
-			$@.root/devicetree.dtb)
+			$@.root/devicetree.dtb; fi)
 	chmod 0644 $@.root/*
 	chmod 0755 $@.root
 	E2FSPROGS_FAKE_TIME=$(FORTIGATE_EPOCH) \
@@ -224,6 +253,10 @@ define Device/Default
   # Largest flatkc (and inflated payload) the boot loader is known to
   # take, in bytes; empty: no check
   FORTIGATE_FLATKC_MAX :=
+  # Fields of the flatkc header that differ between models; empty: the
+  # values of the FortiSOC1 to FortiSOC3 kernels
+  FORTIGATE_FLATKC_END :=
+  FORTIGATE_FLATKC_TAG :=
   # Physical address where the boot loader loads the rootfs.gz of the
   # container, needed with a separate ramdisk only; empty: unknown
   FORTIGATE_INITRD_ADDR :=

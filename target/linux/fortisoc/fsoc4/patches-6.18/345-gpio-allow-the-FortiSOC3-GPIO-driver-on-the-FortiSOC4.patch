@@ -1,0 +1,19 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] gpio: allow the FortiSOC3 GPIO driver on the FortiSOC4
+
+The NP6XLite of the FortiSOC4 has the GPIO block of the FortiSOC3, which
+the driver registers read only there (fortinet,fsoc4-gpio).
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -329,7 +329,7 @@
+ 
+ config GPIO_FSOC3
+ 	bool "Fortinet FortiSOC3 GPIO"
+-	depends on OF && (ARCH_FSOC3 || COMPILE_TEST)
++	depends on OF && (ARCH_FSOC3 || ARCH_FSOC4 || COMPILE_TEST)
+ 	select MFD_SYSCON
+ 	help
+ 	  Driver for the 32 GPIO lines of the Fortinet FortiSOC3 network

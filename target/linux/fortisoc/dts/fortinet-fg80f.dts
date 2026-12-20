@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Fortinet FortiGate 80F: FortiSOC4, 4 GiB of RAM, eMMC. Console on
+ * ttyS0 at 9600 (as on the 40F; the stock device tree says 115200 in
+ * stdout-path but the command line of the stock kernel says 9600), eight
+ * cores (four with -DFG80F_4CPUS), NP6XLite network processor with the
+ * ten front ports, eMMC read-only apart from the windows of the
+ * installer and of the persistent storage (variants below), boot flash
+ * read-only, I2C buses read-only (the driver refuses any write by
+ * default, but the channel select of the SFP mux) with their other board
+ * circuits disabled, watchdog module and xHCI glue loaded at boot. No
+ * register backed by a battery is ever written (the RTC driver writes
+ * only on an explicit request, never at probe).
+ */
+
+/dts-v1/;
+
+#include "fsoc4.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/*
+ * Two variants, chosen by the preprocessor flags of the image build
+ * (make DTS_CPPFLAGS=..., see image/fsoc4.mk), as on the 40F:
+ *   (none)           the default, FG80F_PERSIST: the write windows of the
+ *                    installer (sector 0 and partition 2, once armed),
+ *                    the persistent window and the rootfs_data node of
+ *                    the overlay (installed image); -DFG80F_PERSIST
+ *                    gives the same device tree
+ *   -DFG80F_STRICT   eMMC guard strictly read-only: no write window, no
+ *                    sector-0 bytes, no rootfs_data node; the system runs
+ *                    from RAM (test images booted with [R])
+ *
+ * FG80F_P2_START: start of partition 2 of the eMMC (the slot of image 1,
+ * 524 288 sectors), in 512-byte sectors, read under an image without it
+ * (/sys/block/mmcblk0/mmcblk0p2/start: 786440, the value of the 40F and
+ * the 60E). The same value is FGT80F_SLOT_LBA in
+ * base-files/lib/upgrade/platform.sh.
+ *
+ * FG80F_CONTAINER_SECTORS: size of the container at the head of the slot
+ * (FORTIGATE_CONTAINER_SECTORS of the device in fsoc4.mk, which must give
+ * the same value): 65528 sectors (32 764 KiB, the default), rootfs_data
+ * from sector L2 + 65536 of the eMMC, or 32760 sectors (16 380 KiB, the
+ * earlier images), rootfs_data from sector L2 + 32768.
+ *
+ * Fallbacks, each back to the earlier behaviour of its own part (any
+ * variant above):
+ *   -DFG80F_NO_MAC   no base MAC address cell (random port addresses);
+ *                    at run time, the module parameter mac_nvmem=0 of
+ *                    fortinet-np6xlite does the same
+ *   -DFG80F_4CPUS    cores 4 to 7 disabled, one cluster (the four cores
+ *                    of the first images; default eight cores, patch
+ *                    346 indexed by rank, CONFIG_NR_CPUS=8); at run time,
+ *                    maxcpus=4 on the command line does the same
+ *   -DFG80F_NO_GPIO  no LED, button or power supply line (both GPIO banks
+ *                    read only, as before)
+ */
+#if defined(FG80F_P2_START) && defined(FG80F_STRICT)
+#error "FG80F_P2_START and FG80F_STRICT together"
+#endif
+#ifndef FG80F_STRICT
+#ifndef FG80F_P2_START
+#define FG80F_P2_START 786440
+#endif
+#ifndef FG80F_PERSIST
+#define FG80F_PERSIST
+#endif
+#endif
+#if defined(FG80F_PERSIST) && !defined(FG80F_P2_START)
+#error "FG80F_PERSIST without FG80F_P2_START (FG80F_STRICT set?)"
+#endif
+#if defined(FG80F_P2_START) && !defined(FG80F_STRICT)
+#define FG80F_WINDOWS
+#if ((FG80F_P2_START) % 8) != 0
+#error "FG80F_P2_START: not a multiple of 8 sectors (4 KiB pages of rootfs_data)"
+#endif
+#if (FG80F_P2_START) < 1 || (FG80F_P2_START) + 524288 > 20365312
+#error "FG80F_P2_START: partition 2 out of the eMMC (20 365 312 sectors)"
+#endif
+#if defined(FG80F_PERSIST)
+#define FG80F_ROOTFS_DATA
+#endif
+#endif
+
+#ifndef FG80F_CONTAINER_SECTORS
+#define FG80F_CONTAINER_SECTORS 65528
+#endif
+#if (FG80F_CONTAINER_SECTORS) == 32760
+#define FG80F_RD_OFS 32768
+#elif (FG80F_CONTAINER_SECTORS) == 65528
+#define FG80F_RD_OFS 65536
+#else
+#error "FG80F_CONTAINER_SECTORS: neither 32760 nor 65528 sectors"
+#endif
+#define FG80F_RD_SECTORS (524288 - (FG80F_RD_OFS))
+
+/*
+ * Internal RTC (rtc@fc700000 of fsoc4.dtsi), kept on battery: the clock is
+ * writable with rtc_fsoc3.allow_write=1 on the kernel command line of the
+ * FortiSOC4 images, as on the 40F (no fortinet,read-only here).
+ */
+
+/ {
+	model = "Fortinet FortiGate 80F";
+	compatible = "fortinet,fg80f", "fortinet,fsoc4";
+
+	aliases {
+		serial1 = &uart1;	/* ttyS1: BLE module (CC2640R2), see &uart1 */
+		serial2 = &uart2;
+		serial3 = &uart3;
+	};
+
+	/*
+	 * the two SFP cages, media shared with the RJ45 of wan1 and wan2
+	 * (combo ports, one PHY of the 88E1545 family each, MODE 7 = media
+	 * chosen by the PHY itself, never written). Described for what they
+	 * are, 1000BASE-X only (QSGMII side of the PHY). No GPIO line: no
+	 * MOD_ABS, LOS, TX_FAULT nor TX_DISABLE pin reaches the SoC or the
+	 * TCA9554; presence = ACK at 0x50,
+	 * status in byte 110 of A2h. The kernel has no sfp/phylink driver
+	 * (no PHYLIB): nothing binds these nodes, whose state machine would
+	 * write the module (soft TX_DISABLE, power level, PHY at 0x56).
+	 * fortinet-np6xlite follows fortinet,sfp-cages of its node to read
+	 * the module EEPROM for ethtool -m, read only.
+	 */
+	sfp1: sfp-1 {
+		compatible = "sff,sfp";
+		i2c-bus = <&sfp1_i2c>;
+	};
+
+	sfp2: sfp-2 {
+		compatible = "sff,sfp";
+		i2c-bus = <&sfp2_i2c>;
+	};
+
+	chosen {
+		stdout-path = "serial0:9600n8";
+	};
+
+	/*
+	 * 4 GiB of DDR; the CPU is given the first 3.75 GiB, as by the device
+	 * tree of the stock firmware (its peripherals live at 0xF0000000 and
+	 * above). the NP6XLite is given, as by the stock firmware, NP
+	 * addresses 0xF0000000-0xFFFFFFFF (TCE counters 0xF0000000, session
+	 * tables PHT 0xF3000000 and OFT 0xFB000000), outside this node: no
+	 * reserved-memory, the driver never maps them and has the NP zero its
+	 * tables (struct fnp6x_ddr, np6xlite-hwinit-80f.seq).
+	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0xf0000000>;
+	};
+
+	/* Rate not known yet: the 40F value, at most 100 MHz expected. */
+	sdhi_clk: clock-sdhi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <90909090>;
+	};
+
+#ifndef FG80F_NO_GPIO
+	aliases {
+		led-boot = &led_status_green;
+		led-failsafe = &led_status_orange;
+		led-running = &led_status_green;
+		led-upgrade = &led_status_orange;
+	};
+
+	/*
+	 * Reset button (low bank line 4), polled, never made an input or an
+	 * output (the fsoc4-gpio driver has no direction_input): the node of
+	 * the 40F, taken by gpio-button-hotplug (/etc/rc.button/reset).
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * The two power inputs (low bank line 22, high bank line 9), read
+	 * only: /sys/class/gpio/psu-a/value and psu-b/value, 1 = input
+	 * present (both lines active low). Levels to read, not keys: no
+	 * event at boot nor on a change. Test reading of 2026-11-21 (one
+	 * input left plugged, the other plugged then unplugged): low bank
+	 * line 22 follows the second input, high bank line 9 reads low with
+	 * the input that stays plugged. Which connector is PSU 1 or PSU 2
+	 * for the stock firmware is not tied to these lines yet, hence the
+	 * names psu-a / psu-b by line, not psu1 / psu2.
+	 */
+	power-inputs {
+		compatible = "gpio-export";
+
+		psu-a {
+			gpio-export,name = "psu-a";
+			gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
+		};
+
+		psu-b {
+			gpio-export,name = "psu-b";
+			gpios = <&gpio1 9 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * HA and STATUS bicolour LEDs of the front panel: low bank lines
+	 * 0-3, the LED lines of fortinet,output-lines (as on the 40F; line 7,
+	 * also listed, is the TPM select of the boot flash port), all
+	 * active high. Test reading of 2026-11-21 (one line driven high at a
+	 * time, seen on the front panel): line 0 HA green, line 1 HA orange,
+	 * line 2 STATUS green, line 3 STATUS orange (the order of the 40F does
+	 * not hold here). STATUS green is lit for a running unit, the other
+	 * three are off (HA lit only in an HA cluster by the stock firmware).
+	 * The port LEDs are the LED pins of the PHYs, set by
+	 * fortinet-np6xlite (not described here).
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_status_green: led-status-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+
+		led_status_orange: led-status-orange {
+			color = <LED_COLOR_ID_ORANGE>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-ha-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ha";
+			gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-ha-orange {
+			color = <LED_COLOR_ID_ORANGE>;
+			function = "ha";
+			gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+#endif
+
+#ifdef FG80F_ROOTFS_DATA
+	/*
+	 * Writable file system of the slot of image 1, on the eMMC, for
+	 * user space, as on the 40F
+	 */
+	rootfs-data {
+		compatible = "fortinet,disk-rootfs-data";
+		/* 10 182 656 KiB (/proc/partitions) */
+		fortinet,disk-sectors = /bits/ 64 <20365312>;
+		fortinet,rootfs-data = <((FG80F_P2_START) + FG80F_RD_OFS) FG80F_RD_SECTORS>;
+	};
+#endif
+};
+
+/*
+ * The eight cores of the SoC, in two groups of four (the first one in
+ * fsoc4.dtsi, the only one the 40F family uses): cores 4 to 7 (MPIDR
+ * 0x100 to 0x103) are released by the FortiSOC4 spin-table code (patch
+ * 346) at their rank 4 to 7 (mailbox 0x480 + 8 * rank, bits rank and
+ * 8 + rank of 0x100), as the stock kernel of the 80F does; each group
+ * has its own L2 cache. The nodes are in rank order (the logical CPU
+ * number must equal the rank). -DFG80F_4CPUS keeps them disabled (the
+ * four cores of an earlier image).
+ */
+&{/cpus} {
+	cpu4: cpu@100 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x100>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+#ifdef FG80F_4CPUS
+		status = "disabled";
+#endif
+	};
+
+	cpu5: cpu@101 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x101>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+#ifdef FG80F_4CPUS
+		status = "disabled";
+#endif
+	};
+
+	cpu6: cpu@102 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x102>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+#ifdef FG80F_4CPUS
+		status = "disabled";
+#endif
+	};
+
+	cpu7: cpu@103 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x103>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+#ifdef FG80F_4CPUS
+		status = "disabled";
+#endif
+	};
+
+	l2_1: l2-cache1 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-unified;
+	};
+
+	cpu-map {
+		cluster0 {
+			core0 {
+				cpu = <&cpu0>;
+			};
+			core1 {
+				cpu = <&cpu1>;
+			};
+			core2 {
+				cpu = <&cpu2>;
+			};
+			core3 {
+				cpu = <&cpu3>;
+			};
+		};
+#ifndef FG80F_4CPUS
+
+		cluster1 {
+			core0 {
+				cpu = <&cpu4>;
+			};
+			core1 {
+				cpu = <&cpu5>;
+			};
+			core2 {
+				cpu = <&cpu6>;
+			};
+			core3 {
+				cpu = <&cpu7>;
+			};
+		};
+#endif
+	};
+};
+
+/*
+ * Bank 0 of the two GPIO banks of the 80F has 24 lines in the stock
+ * device tree (32 on the 40F; the driver registers 32 whatever the
+ * device tree says). Both banks sit inside the register window of the
+ * network processor: mapped without claiming it. Lines usable here: 0-3
+ * (HA and STATUS LEDs) and 7 (TPM select, driven by the boot flash port
+ * only: low, high for the length of a TPM message), the only ones that
+ * may be driven, 4 (reset button) and 22 (power input psu-a), both read
+ * only. Every other line is reserved, never requested: 5, 6, 8, 11, 17,
+ * 23 (bypass lines of the 80F-BP variant; the 80F has no bypass: never
+ * driven, nothing described), 9, 12, 16 (PHY interrupts), 13-15 (PHY
+ * reset, written by the NP driver itself), docs
+ *
+ */
+&gpio0 {
+	ngpios = <24>;
+#ifndef FG80F_NO_GPIO
+	gpio-reserved-ranges = <5 2>, <8 14>, <23 9>;
+	fortinet,output-lines = <0x8f>;
+#endif
+};
+
+/* Read-only buses: the driver refuses any write by default. */
+&i2c0 {
+	status = "okay";
+
+	/*
+	 * NCT7802 temperature/fan controller of the stock device tree,
+	 * kept disabled (probing it writes control registers). Nothing
+	 * answers at 0x22 or 0x28 on this bus (i2cdetect): the GPIO
+	 * expander of the stock device tree at 0x22 is not described (the
+	 * front panel LEDs and the reset button are on the low GPIO bank
+	 * of the SoC).
+	 */
+	nct7802@28 {
+		compatible = "nuvoton,nct7802";
+		reg = <0x28>;
+		status = "disabled";
+	};
+};
+
+&i2c1 {
+	status = "okay";
+	/* 
+	 * the control register of the PCA9542 is the only
+	 * register of this bus the driver lets be written (channel select,
+	 * values 0-7, alone in a transfer); the EEPROMs of the SFP modules
+	 * behind it stay read-only (A0h/A2h: register pointer of a read).
+	 */
+	fortinet,mux-select = <0x71>;
+
+	/*
+	 * PCA9542 mux in front of the two SFP cages: channel 0 = SFP1 (wan1),
+	 * channel 1 = SFP2 (wan2), the adapters "i2c-1-mux (chan_id 0/1)"
+	 * the stock firmware looks up by name (i2c-2 and i2c-3 in testing).
+	 * Deselected after each transfer, as the
+	 * stock firmware. 0x68 on the parent bus, not described.
+	 * No PCF8563 on this board, unlike the 40F.
+	 */
+	i2c-mux@71 {
+		compatible = "nxp,pca9542";
+		reg = <0x71>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		i2c-mux-idle-disconnect;
+
+		sfp1_i2c: i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		sfp2_i2c: i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};
+
+/*
+ * fsoc3-wdt is a module loaded at boot; procd arms the watchdog as soon
+ * as /dev/watchdog exists.
+ */
+&wdt {
+	status = "okay";
+};
+
+/*
+ * second UART (UART1, SPI 11, the 8250_em driver of ttyS0, 48 MHz
+ * clock), ttyS1 by the serial1 alias (above, as in fsoc4.dtsi): the BLE
+ * module of the 80F, a TI CC2640R2 running a proprietary serial bridge of
+ * the stock firmware (binary frames, no HCI), 115200 8N1 without flow
+ * control. named and
+ * enabled only, nothing is sent to it: no getty (the console stays ttyS0
+ * at 9600, stdout-path above), no hciattach, no child node (a serdev
+ * child would take ttyS1 away), and none of the GPIO lines of the module
+ * (reset, enable) is described or driven.
+ */
+&uart1 {
+	status = "okay";
+};
+
+/*
+ * xhci-fsoc4 is a module loaded at boot after xhci-plat-hcd (it writes the
+ * system manager, then INTEN.XHC of the host glue).
+ */
+&usb_glue {
+	status = "okay";
+};
+
+&{/soc} {
+	/*
+	 * UARTs 2 and 3 of the FortiSOC4 (four on the 80F, two on the 40F),
+	 * as in the stock device tree: kept disabled, nothing is known to
+	 * be attached to them (the BLE module is on UART1, enabled above).
+	 */
+	uart2: serial@fb002000 {
+		compatible = "renesas,em-uart";
+		reg = <0x0 0xfb002000 0x0 0x1000>;
+		interrupts = <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&uart_clk>;
+		clock-names = "sclk";
+		status = "disabled";
+	};
+
+	uart3: serial@fb003000 {
+		compatible = "renesas,em-uart";
+		reg = <0x0 0xfb003000 0x0 0x1000>;
+		interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&uart_clk>;
+		clock-names = "sclk";
+		status = "disabled";
+	};
+
+	/*
+	 * Second GPIO bank of the 80F, read only (no output line): line 9
+	 * (power input psu-b) only; 6-7 (bypass of the 80F-BP variant, none on
+	 * the 80F) and every other line reserved, never requested.
+	 */
+	gpio1: gpio@f501f580 {
+		compatible = "fortinet,fsoc4-gpio";
+		reg = <0x0 0xf501f580 0x0 0x80>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+#ifndef FG80F_NO_GPIO
+		gpio-reserved-ranges = <0 9>, <10 22>;
+#endif
+	};
+
+	/*
+	 * NP6XLite network processor: the register window and the
+	 * system-controller view of the PHY reset, as on the 40F. The driver
+	 * (fortinet-np6xlite) takes the board from the root compatible
+	 * (fortinet,fg80f): ten ports named as the front panel (wan1, wan2,
+	 * internal1-6, a, b), PHY reset on lines 13-15 of the low GPIO bank,
+	 * QSGMII PCS blocks 0-2, hardware init sequence
+	 * np6xlite-hwinit-80f.seq; base MAC address from the boot flash
+	 * (below). fortinet,sfp-cages gives the cage of each
+	 * combo port, in the order of the port table (wan1, wan2), read by
+	 * ethtool -m only; the carrier of the fibre side through
+	 * combo_fiber (default off). The PHY reset of the driver leaves
+	 * high GPIO 6-7 as it finds them driven (low, as the stock
+	 * firmware): the 80F has no bypass (the 80F-BP has), nothing else is
+	 * done with these lines. The random number generator of the
+	 * NP6XLite: trng@f501f980 below.
+	 */
+	np: ethernet@f5000000 {
+		compatible = "fortinet,fsoc4-np6xlite";
+		reg = <0x0 0xf5000000 0x0 0x100000>,
+		      <0x0 0xfc000300 0x0 0x200>;
+		fortinet,sfp-cages = <&sfp1>, <&sfp2>;
+		/*
+		 * One line per host receive queue (SPI 48-55, one queue per
+		 * CPU), then the error line of the queues (SPI 56), rising
+		 * edge, as the stock firmware requests them (its hwirq 80-88).
+		 * Used by the driver under rx_irq only, as on the 40F.
+		 */
+		interrupts = <GIC_SPI 48 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 49 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 50 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 51 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 52 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 53 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 54 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 55 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 56 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "hif0", "hif1", "hif2", "hif3", "hif4",
+				  "hif5", "hif6", "hif7", "err";
+#ifndef FG80F_NO_MAC
+		/* base MAC address of the board; port n = base + n in the
+		 * order of the driver's port table (wan1 0, wan2 1,
+		 * internal1 2, ...), as the stock firmware (wan1 = base,
+		 * internal1 = base + 2 under FortiOS) */
+		nvmem-cells = <&macaddr_uboot_1fd880 0>;
+		nvmem-cell-names = "mac-address";
+#endif
+		/*
+		 * The host queues snoop the CPU caches through the CCI-500, as
+		 * the stock firmware treats them (cached rings, no cache
+		 * maintenance per packet): no clean or invalidate around the
+		 * buffers mapped for the host queues.
+		 */
+		dma-coherent;
+	};
+
+	/*
+	 * Random number generator of the NP6XLite, the node of the
+	 * 40F (same SoC): its 16 registers inside the window of the network
+	 * driver, mapped without claiming it, and the clock gate status words
+	 * of the crypto block of the NP, read only. fsoc4-trng is loaded at
+	 * boot after the network driver with stage=4 (enable, 64 words
+	 * checked, hwrng registered).
+	 */
+	trng@f501f980 {
+		compatible = "fortinet,fsoc4-trng";
+		reg = <0x0 0xf501f980 0x0 0x80>,
+		      <0x0 0xf501e000 0x0 0x18>;
+	};
+
+	/*
+	 * eMMC controller, same family as on the 40F: PIO only, 4-bit bus,
+	 * slow clock whatever the source rate, no SD/SDIO probing,
+	 * read-only (core guard: read commands only). With FG80F_P2_START
+	 * (not STRICT): the windows of the installer, sector 0 and the slot
+	 * (partition 2), opened without arming; with FG80F_PERSIST also the
+	 * persistent window of rootfs_data (sectors L2 + R to L2 + 524287,
+	 * R = FG80F_RD_OFS, after the container at sectors L2 to
+	 * L2 + FG80F_CONTAINER_SECTORS - 1), as on the 40F.
+	 */
+	mmc@f3010000 {
+		compatible = "fortinet,fsoc4-sdhi", "fortinet,fsoc3-sdhi";
+		reg = <0x0 0xf3010000 0x0 0x2000>;
+		interrupts = <GIC_SPI 148 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sdhi_clk>;
+		bus-width = <4>;
+		max-frequency = <12500000>;
+		non-removable;
+		no-sdio;
+		no-sd;
+		fortinet,force-ro;
+		fortinet,sysmgr = <&sysmgr>;
+#ifdef FG80F_WINDOWS
+		fortinet,write-windows = <0 1>, <(FG80F_P2_START) 524288>;
+		fortinet,sector0-bytes = <0x30 32>, <0x12c 4>, <0x1be 1>, <0x1ce 1>;
+#ifdef FG80F_ROOTFS_DATA
+		fortinet,persistent-windows = <((FG80F_P2_START) + FG80F_RD_OFS) FG80F_RD_SECTORS>;
+#endif
+#endif
+	};
+};
+
+/*
+ * Boot flash: its size is read from the flash (identification, SFDP), the
+ * part named by the stock device tree is not necessarily the one on the
+ * board (as on the 40F). Read-only through its command port
+ * (fsoc4-boot-spi). One partition, the boot loader area of the stock
+ * firmware, read-only, with the base MAC address cell of the 40F layout
+ * (same factory block, found at the same offset in the dump of the 80F).
+ * The TPM 2.0 on chip select 1, behind the select line 7 of the low GPIO
+ * bank (stock device tree): the driver proves the route
+ * at probe (a deep power-down frame sent with the line high must not
+ * reach the flash), checks the flash after each TPM message, refuses any
+ * message to chip select 0, sends TCG SPI frames of 4 or 1 data bytes
+ * only, with the wait of the TPM, allows writes only once two writes to
+ * ACCESS have been read back (alignment proven at probe), and runs only a
+ * short list of TPM 2.0 commands (self test, capabilities, get random,
+ * startup and shutdown, clear): no NV index, no key, but startup and shutdown update
+ * the state the TPM keeps itself, as under the stock firmware. No
+ * interrupt line: polled.
+ */
+&boot_spi {
+	status = "okay";
+#ifndef FG80F_NO_GPIO
+	fortinet,tpm-select-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+#endif
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "uboot";
+				reg = <0x0 0x200000>;
+				read-only;
+
+				/*
+				 * Base MAC address of the board, 6 bytes in the
+				 * factory block (magic CERT at 0x1f8000) of the
+				 * boot loader area, at the offset of the 40F
+				 * (dump L2 of the 80F)
+				 */
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					macaddr_uboot_1fd880: macaddr@1fd880 {
+						compatible = "mac-base";
+						reg = <0x1fd880 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+		};
+	};
+
+	/*
+	 * The port keeps the clock divider of the boot loader (the flash
+	 * and the TPM run at the same rate under the stock firmware): the
+	 * frequency below is not applied, kept low for the core.
+	 */
+	tpm@1 {
+		compatible = "tcg,tpm_tis-spi";
+		reg = <1>;
+		spi-max-frequency = <1000000>;
+#ifdef FG80F_NO_GPIO
+		status = "disabled";
+#endif
+	};
+};

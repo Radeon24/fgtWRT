@@ -239,7 +239,42 @@ static_assert(offsetof(struct fnp6l_sa_desc, hmac2) == 104);
 #define NP6L_MSG_SA_LIFETIME2	8
 #define NP6L_MSG_VOL_HI		GENMASK(30, 0)
 #define NP6L_SA_BYTES_JUMP	SZ_256M
-#define NP6L_SA_SN_SOFT		0xfffe0000
+#define NP6L_SA_SN_SOFT		0xe0000000
+/*
+ * A jump is not taken at once, but a run of NP6L_SA_JUMP_N messages that
+ * agree with each other (each one at most NP6L_SA_BYTES_JUMP past the one
+ * before) is: after a message lost (host queue full) every later one
+ * jumps, and the count would never move again, nor a byte limit expire.
+ */
+#define NP6L_SA_JUMP_N		3
+
+/* Whether a byte count @bytes is taken over @old; @bad/@bad_n: the jumps seen in a row */
+static inline bool fnp6l_sa_bytes_take(u64 old, u64 bytes, u64 *bad, u8 *bad_n)
+{
+	if (bytes >= old && bytes - old <= NP6L_SA_BYTES_JUMP) {
+		*bad_n = 0;
+		return true;
+	}
+	if (bytes < old) {		/* never back */
+		*bad_n = 0;
+		return false;
+	}
+	if (*bad_n && bytes >= *bad && bytes - *bad <= NP6L_SA_BYTES_JUMP)
+		(*bad_n)++;
+	else
+		*bad_n = 1;
+	*bad = bytes;
+	if (*bad_n < NP6L_SA_JUMP_N)
+		return false;
+	*bad_n = 0;
+	return true;
+}
+
+/* Whether a count reached the lower of the soft and hard limit (xfrm_state_check_expire() then) */
+static inline bool fnp6l_sa_lft_near(u64 n, u64 soft, u64 hard)
+{
+	return n >= min(soft, hard);
+}
 
 struct fnp6l_ipsec_msg {
 	u8 src;
@@ -267,6 +302,8 @@ struct fnp6l_sa {
 	struct u64_stats_sync syncp;
 	u64_stats_t bytes, packets;
 	u32 sn;				/* last sequence number reported */
+	u64 bad;			/* byte count of the last jump not taken */
+	u8 bad_n;			/* jumps in a row (fnp6l_sa_bytes_take) */
 	/* Outbound */
 	u32 seq;			/* order of creation */
 	struct list_head tx_node;	/* ips->tx_sas[lif], RCU, tx_lock */
@@ -640,6 +677,26 @@ static void fnp6l_sa_desc_fill(struct fnp6l_sa_desc *desc,
 }
 
 /*
+ * HMAC-MD5-96 and 3DES-CBC are weak: refused unless asked for. Read at
+ * each SA added.
+ */
+static bool ipsec_weak_algos;
+module_param(ipsec_weak_algos, bool, 0644);
+MODULE_PARM_DESC(ipsec_weak_algos,
+		 "also offload SAs with HMAC-MD5-96 or 3DES-CBC (default off: weak, such an SA is refused, its offload fails). Note: inbound SAs are offloaded without anti-replay (replay-window 0 only): a captured ESP packet can be replayed while its SA lives");
+
+/*
+ * The byte and packet limits of an offloaded SA (and the sequence
+ * expiries) only come from messages of the engine, whose form and
+ * emission are not confirmed on this NP: an SA with a finite byte or
+ * packet limit is refused unless they are taken as working.
+ */
+static bool ipsec_lft_msg;
+module_param(ipsec_lft_msg, bool, 0644);
+MODULE_PARM_DESC(ipsec_lft_msg,
+		 "offload SAs with a byte or packet lifetime, counted from the messages of the engine (default off: such an SA is refused, those messages are not confirmed on hardware; time lifetimes always apply)");
+
+/*
  * What the engine offloads, as the NP4Lite: IPv4 ESP tunnels, without ESN,
  * NAT-T nor anti-replay, AES-CBC or 3DES-CBC with HMAC-MD5-96, HMAC-SHA1-96
  * or HMAC-SHA256-128 (GCM and SHA-384/512 only on the lookaside engine, not
@@ -674,9 +731,23 @@ static int fnp6l_sa_check(struct net_device *ndev, struct xfrm_state *x,
 		NL_SET_ERR_MSG_MOD(extack, "ESN is not supported");
 		return -EINVAL;
 	}
+	/*
+	 * A migrated or re-added outbound SA carries its sequence number: the
+	 * engine would start again from 1, a replay for the peer
+	 */
+	if (!in && (x->replay.oseq || (x->replay_esn && x->replay_esn->oseq))) {
+		NL_SET_ERR_MSG_MOD(extack, "outbound SA added with a sequence number: not offloaded");
+		return -EOPNOTSUPP;
+	}
 	if (x->encap) {
 		NL_SET_ERR_MSG_MOD(extack, "encapsulation (NAT-T) is not supported");
 		return -EINVAL;
+	}
+	if (!READ_ONCE(ipsec_lft_msg) &&
+	    (x->lft.soft_byte_limit != XFRM_INF || x->lft.hard_byte_limit != XFRM_INF ||
+	     x->lft.soft_packet_limit != XFRM_INF || x->lft.hard_packet_limit != XFRM_INF)) {
+		NL_SET_ERR_MSG_MOD(extack, "byte or packet lifetime not offloaded (ipsec_lft_msg)");
+		return -EOPNOTSUPP;
 	}
 	if (in && (x->props.replay_window ||
 		   (x->replay_esn && x->replay_esn->replay_window))) {
@@ -715,6 +786,10 @@ static int fnp6l_sa_check(struct net_device *ndev, struct xfrm_state *x,
 		return -EINVAL;
 	}
 	*algs = enc | auth;
+	if ((enc == NP6L_SA_ENC_3DES || auth == NP6L_SA_AUTH_MD5) && !READ_ONCE(ipsec_weak_algos)) {
+		NL_SET_ERR_MSG_MOD(extack, "HMAC-MD5 or 3DES not offloaded (ipsec_weak_algos)");
+		return -EOPNOTSUPP;
+	}
 
 	if (netif_is_lag_port(ndev)) {
 		NL_SET_ERR_MSG_MOD(extack, "port is in a bond");
@@ -964,24 +1039,29 @@ static void fnp6l_xdo_state_free(struct net_device *ndev, struct xfrm_state *x)
 	if (sa->hw) {
 		if (fnp6l_tx_drain(np))
 			keep = true;
-		if (sa->in)
-			fnp6l_ipsec_spi(np, sa->saddr, sa->daddr, sa->spi,
-					sa->lif, sa->idx, false);
+		/*
+		 * An SPI entry not deleted would still point at this index:
+		 * kept out of use, as when the clear fails (never handed to
+		 * another SA while the engine may use it)
+		 */
+		if (sa->in && fnp6l_ipsec_spi(np, sa->saddr, sa->daddr, sa->spi,
+					      sa->lif, sa->idx, false))
+			keep = true;
 		/* whether the engine wrote the entry back to the DDR meanwhile */
 		fnp6l_sa_diag(ips, sa->in, sa->idx, "before clear");
 		ret = fnp6l_tun_write(ips, sa->in, sa->idx, NULL,
 				      sa->in ? NP6L_SA_IB_STRIDE :
 					       NP6L_SA_OB_STRIDE);
-		if (!ret && fnp6l_sa_verify(ips, sa->in, sa->idx, 0, false))
+		if (ret || fnp6l_sa_verify(ips, sa->in, sa->idx, 0, false))
 			keep = true;
 		if (sa->in && ips->nr_in[sa->lif])
 			ips->nr_in[sa->lif]--;
 	}
 	sa->hw = false;
 	list_del(&sa->node);
-	if (keep && !ret)
-		dev_warn(ips->dev, "IPsec SA %u: index kept until the engine resets\n",
-			 sa->idx);
+	if (keep)
+		dev_warn(ips->dev, "IPsec SA %u: index kept until the engine resets (clear %d)\n",
+			 sa->idx, ret);
 	else
 		__clear_bit(sa->idx, ips->sa_used);
 	WRITE_ONCE(ips->nr_sa, ips->nr_sa - 1);
@@ -1042,7 +1122,6 @@ int fnp6l_ipsec_rx(struct fnp6l_ipsec *ips, u32 w0, u32 w1,
 bool fnp6l_ipsec_rx_skb(struct fnp6l_ipsec *ips, struct sk_buff *skb,
 			struct xfrm_state *x)
 {
-	struct xfrm_offload *xo;
 	struct sec_path *sp;
 
 	sp = secpath_set(skb);
@@ -1051,17 +1130,21 @@ bool fnp6l_ipsec_rx_skb(struct fnp6l_ipsec *ips, struct sk_buff *skb,
 		xfrm_state_put(x);
 		return false;
 	}
-	if (unlikely(sp->len == XFRM_MAX_DEPTH)) {
+	if (unlikely(sp->len == XFRM_MAX_DEPTH || sp->olen)) {
 		secpath_reset(skb);
 		XFRM_INC_STATS(dev_net(skb->dev), LINUX_MIB_XFRMINBUFFERERROR);
 		xfrm_state_put(x);
 		return false;
 	}
+	/*
+	 * The SA alone, no offload state (sp->olen not raised): the stack
+	 * checks the frame as one decrypted in software (__xfrm_policy_check:
+	 * selector of the SA, in or fwd policy, templates). CRYPTO_DONE |
+	 * CRYPTO_SUCCESS on a packet offload SA would make
+	 * __xfrm_policy_check2() accept it with nothing checked, a contract
+	 * for devices that enforce the inbound policy themselves.
+	 */
 	sp->xvec[sp->len++] = x;
-	sp->olen++;
-	xo = xfrm_offload(skb);
-	xo->flags = CRYPTO_DONE;
-	xo->status = CRYPTO_SUCCESS;
 	if (skb->pkt_type == PACKET_OTHERHOST)
 		skb->pkt_type = PACKET_HOST;
 	return true;
@@ -1198,13 +1281,51 @@ static int fnp6l_xdo_policy_add(struct xfrm_policy *xp,
 	return 0;
 }
 
+static bool fnp6l_sel_match(const struct xfrm_selector *sel,
+			    const struct fnp6l_ipsec_tuple *t)
+{
+	return addr4_match(t->daddr, sel->daddr.a4, sel->prefixlen_d) &&
+	       addr4_match(t->saddr, sel->saddr.a4, sel->prefixlen_s) &&
+	       !((t->dport ^ sel->dport) & sel->dport_mask) &&
+	       !((t->sport ^ sel->sport) & sel->sport_mask) &&
+	       (!sel->proto || t->proto == sel->proto);
+}
+
+enum fnp6l_pol_verdict {
+	NP6L_POL_NONE,
+	NP6L_POL_BYPASS,
+	NP6L_POL_ESP,
+	NP6L_POL_BLOCK,
+};
+
+static enum fnp6l_pol_verdict
+fnp6l_pol_lookup(struct fnp6l_ipsec *ips, unsigned int lif,
+		 const struct fnp6l_ipsec_tuple *t, struct fnp6l_pol **pol)
+{
+	struct fnp6l_pol *pos;
+
+	list_for_each_entry_rcu(pos, &ips->tx_pols[lif], node) {
+		if (!fnp6l_sel_match(&pos->xp->selector, t))
+			continue;
+		*pol = pos;
+		if (pos->xp->action != XFRM_POLICY_ALLOW)
+			return NP6L_POL_BLOCK;
+		return pos->xp->xfrm_nr ? NP6L_POL_ESP : NP6L_POL_BYPASS;
+	}
+	return NP6L_POL_NONE;
+}
+
 /*
  * Whether a flow direction (in @in_lif, out @out_lif) must stay off the
  * flow engine, which would forward it past an offloaded policy in the
  * clear, or forward in the clear the traffic of a tunnel once decapsulated:
- * any outbound policy on the egress LIF refuses it, and an inbound SA on the
+ * any outbound policy on the egress LIF refuses it, an inbound SA on the
  * ingress LIF whose selector covers it (or any, an SA with no IPv4
- * selector). Under the flow-engine lock.
+ * selector), and an outbound policy of the ingress LIF that sends the
+ * reverse tuple to a tunnel or blocks it: the return direction of a flow
+ * sent through a tunnel, which only frames in the clear entering there
+ * would match (the tunnel stays declared once its last inbound SA is
+ * gone, inbound SAs being optional). Under the flow-engine lock.
  */
 bool fnp6l_ipsec_ft_refuse(struct fnp6l_ipsec *ips, unsigned int in_lif,
 			   unsigned int out_lif,
@@ -1230,6 +1351,23 @@ bool fnp6l_ipsec_ft_refuse(struct fnp6l_ipsec *ips, unsigned int in_lif,
 				atomic_long_inc(&ips->ft_refused);
 				return true;
 			}
+		}
+	}
+	if (in_lif < NP6L_MAX_LIF && READ_ONCE(ips->nr_pols[in_lif])) {
+		const struct fnp6l_ipsec_tuple rev = {
+			.saddr = key->daddr, .daddr = key->saddr,
+			.sport = key->dport, .dport = key->sport,
+			.proto = key->proto,
+		};
+		enum fnp6l_pol_verdict v;
+		struct fnp6l_pol *pol;
+
+		rcu_read_lock();
+		v = fnp6l_pol_lookup(ips, in_lif, &rev, &pol);
+		rcu_read_unlock();
+		if (v == NP6L_POL_ESP || v == NP6L_POL_BLOCK) {
+			atomic_long_inc(&ips->ft_refused);
+			return true;
 		}
 	}
 	return false;
@@ -1269,39 +1407,6 @@ static void fnp6l_xdo_policy_free(struct xfrm_policy *xp)
 
 /* ------------------------------------------------------------- TX path */
 
-static bool fnp6l_sel_match(const struct xfrm_selector *sel,
-			    const struct fnp6l_ipsec_tuple *t)
-{
-	return addr4_match(t->daddr, sel->daddr.a4, sel->prefixlen_d) &&
-	       addr4_match(t->saddr, sel->saddr.a4, sel->prefixlen_s) &&
-	       !((t->dport ^ sel->dport) & sel->dport_mask) &&
-	       !((t->sport ^ sel->sport) & sel->sport_mask) &&
-	       (!sel->proto || t->proto == sel->proto);
-}
-
-enum fnp6l_pol_verdict {
-	NP6L_POL_NONE,
-	NP6L_POL_BYPASS,
-	NP6L_POL_ESP,
-	NP6L_POL_BLOCK,
-};
-
-static enum fnp6l_pol_verdict
-fnp6l_pol_lookup(struct fnp6l_ipsec *ips, unsigned int lif,
-		 const struct fnp6l_ipsec_tuple *t, struct fnp6l_pol **pol)
-{
-	struct fnp6l_pol *pos;
-
-	list_for_each_entry_rcu(pos, &ips->tx_pols[lif], node) {
-		if (!fnp6l_sel_match(&pos->xp->selector, t))
-			continue;
-		*pol = pos;
-		if (pos->xp->action != XFRM_POLICY_ALLOW)
-			return NP6L_POL_BLOCK;
-		return pos->xp->xfrm_nr ? NP6L_POL_ESP : NP6L_POL_BYPASS;
-	}
-	return NP6L_POL_NONE;
-}
 
 static bool fnp6l_sa_better(const struct fnp6l_sa *sa,
 			    const struct fnp6l_sa *than)
@@ -1526,7 +1631,7 @@ bool fnp6l_ipsec_msg(struct fnp6l_ipsec *ips, const void *buf, unsigned int len)
 			((u64)FIELD_GET(NP6L_MSG_VOL_HI, le32_to_cpu(msg->hi)) << 16 |
 			 le16_to_cpu(msg->lo));
 		old = u64_stats_read(&sa->bytes);
-		if (bytes < old || bytes - old > NP6L_SA_BYTES_JUMP) {
+		if (!fnp6l_sa_bytes_take(old, bytes, &sa->bad, &sa->bad_n)) {
 			atomic_long_inc(&ips->msg_bad);
 			dev_warn_once(ips->dev,
 				      "IPsec SA %u: byte lifetime message not taken, count %llu; the next ones are counted (ipsec_msg_bad)\n",
@@ -1563,8 +1668,10 @@ bool fnp6l_ipsec_msg(struct fnp6l_ipsec *ips, const void *buf, unsigned int len)
 		break;
 	}
 
-	if (check && (u64_stats_read(&sa->bytes) >= x->lft.soft_byte_limit ||
-		      u64_stats_read(&sa->packets) >= x->lft.soft_packet_limit))
+	if (check && (fnp6l_sa_lft_near(u64_stats_read(&sa->bytes), x->lft.soft_byte_limit,
+					x->lft.hard_byte_limit) ||
+		      fnp6l_sa_lft_near(u64_stats_read(&sa->packets), x->lft.soft_packet_limit,
+					x->lft.hard_packet_limit)))
 		xfrm_state_check_expire(x);
 unlock:
 	spin_unlock(&x->lock);

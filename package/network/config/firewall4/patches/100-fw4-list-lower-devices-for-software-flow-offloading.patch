@@ -1,0 +1,87 @@
+From: Julius Bairaktaris <julius@bairaktaris.de>
+Date: Sun, 8 Nov 2026 10:54:13 +0100
+Subject: [PATCH] fw4: list lower devices for software flow offloading
+
+commit a945b12c989f29543250fe29c43a8897e4ec32cb upstream.
+
+Since Linux commit 871df5007eda ("netfilter: flowtable: bail out if
+forward path cannot be discovered"), a flow is offloaded only if the
+device at the bottom of its forward path is a flowtable device. Behind
+a bridge that is the bridge port, behind a VLAN its lower device. With
+software offloading, fw4 lists only the zone devices, so flows through
+br-lan or a VLAN WAN stay on the classic path.
+
+Resolve the lower devices for software offloading as for hardware
+offloading. This undoes e009588 ("fw4: do not add physical devices
+for soft offload").
+
+Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
+Link: https://github.com/openwrt/firewall4/pull/116
+Signed-off-by: Robert Marko <robimarko@gmail.com>
+[Radeon24: backported to b6e5157 without the <member>.sta* name prefix
+ of a wireless bridge member (296ddab, not in this version); the kernel
+ of this tree carries 871df5007eda (generic backport 699); test case
+ left out.]
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -505,12 +505,12 @@
+ 		return v;
+ 	},
+ 
+-	resolve_hw_offload_devices: function() {
+-		if (!this.default_option("flow_offloading_hw"))
+-			return null;
++	resolve_offload_devices: function() {
++		if (!this.default_option("flow_offloading"))
++			return [];
+ 
+ 		let devstatus = null;
+-		let devices = null;
++		let devices = [];
+ 		let bus = ubus.connect();
+ 
+ 		if (bus) {
+@@ -520,38 +520,14 @@
+ 
+ 		for (let zone in this.zones())
+ 			for (let device in zone.related_physdevs)
+-				push(devices ||= [], ...resolve_lower_devices(devstatus, device));
+-
+-		if (!devices)
+-			return null;
++				push(devices, ...resolve_lower_devices(devstatus, device));
+ 
+ 		devices = sort(uniq(devices));
+ 
+-		if (!nft_try_hw_offload(devices)) {
++		if (this.default_option("flow_offloading_hw") && length(devices) &&
++		    !nft_try_hw_offload(devices)) {
+ 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+ 			this.state.defaults.flow_offloading_hw = false;
+-
+-			return null;
+-		}
+-
+-		return devices;
+-	},
+-
+-	resolve_offload_devices: function() {
+-		if (!this.default_option("flow_offloading"))
+-			return [];
+-
+-		let devices = this.resolve_hw_offload_devices();
+-
+-		if (!devices) {
+-			devices = [];
+-
+-			for (let zone in this.zones())
+-				for (let device in zone.related_physdevs)
+-					if (fs.access(`/sys/class/net/${device}`))
+-						push(devices, device);
+-
+-			devices = sort(uniq(devices));
+ 		}
+ 
+ 		return devices;

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Read-only status of the FortiGate specific features for LuCI: model,
-// capabilities, live fan readings, USB management port and the offload
-// parameters of the network processor. Nothing is written here; settings
-// go through UCI and /etc/init.d/fgtwrt (the offload parameters are shown
-// only, never set from LuCI).
+// capabilities, live fan readings, USB management port, the offload
+// parameters of the network processor and the state of every driver
+// parameter of the catalogs (method "params"). Nothing is written here;
+// settings go through UCI and /etc/init.d/fgtwrt (reload trigger).
 
 'use strict';
 
 import { readfile, popen, glob, stat } from 'fs';
+import * as params from 'fgtwrt.params';
 
 function rd(path) {
 	let v = readfile(path);
@@ -122,7 +123,23 @@ function np_status(np) {
 	};
 }
 
+// Catalogs of the driver parameters and, per parameter, the running
+// value, the value set in UCI, its error and whether it waits for a boot
+// (library of fgtwrt-base).
+function params_status() {
+	let c = require('uci').cursor();
+	c.load('fgtwrt');
+	let st = params.status(c);
+	return { catalogs: params.catalogs(), sections: st.sections };
+}
+
 const methods = {
+	params: {
+		call: function() {
+			return params_status();
+		}
+	},
+
 	status: {
 		call: function() {
 			let res = {

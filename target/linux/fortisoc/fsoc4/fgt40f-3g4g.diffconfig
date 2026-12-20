@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiGate 40F-3G4G: difference to the FWF-40F-3G4G sets (same FortiSoC4 board and NP6XLite: same platform = same
+# functions). Applied on top of fwf40f-prod.diffconfig (production) or fwf40f-test.diffconfig, it changes only what
+# the FortiGate 40F-3G4G hardware lacks:
+# - device profile fgt-40f-3g4g instead of fwf-40f-3g4g: drops the radio packages of that profile (ath10k-ct and
+#   the QCA9984 firmware, hostapd/wpad, wifi-scripts, mac80211, kmod-pcie-fsoc4) and takes its own DTS; the LTE
+#   modem packages stay (qmi_wwan, cdc_mbim, option, qcserial, uqmi, umbim; luci-proto-qmi and qmi-utils);
+# Reproduce with:
+#   cat target/linux/fortisoc/fsoc4/fwf40f-prod.diffconfig target/linux/fortisoc/fsoc4/fgt40f-3g4g.diffconfig > .config
+#   make defconfig
+# CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fwf-40f-3g4g is not set
+CONFIG_TARGET_fortisoc_fsoc4_DEVICE_fortinet_fgt-40f-3g4g=y

@@ -1,0 +1,28 @@
+{
+	"section": "rng",
+	"title": "Random number generator",
+	"module": "fsoc4_trng",
+	"kmod": "fsoc4-trng",
+	"params": [
+		{
+			"name": "quality",
+			"type": "uint",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 16,
+			"desc": "Entropy credited per 1024 bits read (1: mixed into the pool, almost no credit). At most 16 while the generator is not characterised: credited as if each bit carried 1/64 bit of min-entropy, which a bit stuck at one value 98.9 % of the time still gives; the driver keeps a source with up to 15 failed self-tests of 32"
+		},
+		{
+			"name": "stage",
+			"type": "uint",
+			"default": 4,
+			"apply": "image",
+			"level": "expert",
+			"min": 0,
+			"max": 4,
+			"desc": "Bring-up stage (4: generator registered); set by the image"
+		}
+	]
+}

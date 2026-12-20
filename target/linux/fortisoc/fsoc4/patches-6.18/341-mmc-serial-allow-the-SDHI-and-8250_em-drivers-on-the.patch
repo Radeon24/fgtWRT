@@ -1,0 +1,29 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] mmc, serial: allow the SDHI and 8250_em drivers on the FortiSOC4
+
+The FortiSOC4 keeps the UART and the eMMC controller of the FortiSOC3.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/mmc/host/Kconfig
++++ b/drivers/mmc/host/Kconfig
+@@ -704,7 +704,7 @@
+ 
+ config MMC_SDHI
+ 	tristate "Renesas SDHI SD/SDIO controller support"
+-	depends on SUPERH || ARCH_RENESAS || ARCH_FSOC3 || COMPILE_TEST
++	depends on SUPERH || ARCH_RENESAS || ARCH_FSOC3 || ARCH_FSOC4 || COMPILE_TEST
+ 	depends on (RESET_CONTROLLER && REGULATOR) || !OF
+ 	select MMC_TMIO_CORE
+ 	help
+--- a/drivers/tty/serial/8250/Kconfig
++++ b/drivers/tty/serial/8250/Kconfig
+@@ -412,7 +412,7 @@
+ config SERIAL_8250_EM
+ 	tristate "Support for Emma Mobile integrated serial port"
+ 	depends on SERIAL_8250 && HAVE_CLK
+-	depends on ARCH_RENESAS || ARCH_FSOC3 || COMPILE_TEST
++	depends on ARCH_RENESAS || ARCH_FSOC3 || ARCH_FSOC4 || COMPILE_TEST
+ 	help
+ 	  Selecting this option will add support for the integrated serial
+ 	  port hardware found on the Emma Mobile line of processors.

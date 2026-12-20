@@ -117,6 +117,9 @@ define Build/fortigate-x86-payload
 	setup=$$(od -An -tu1 -j $$((0x1f1)) -N 1 $@ | tr -d ' '); \
 	[ $$setup -ne 0 ] || setup=4; \
 	hlen=$$((0x202 + $$(od -An -tu1 -j $$((0x201)) -N 1 $@ | tr -d ' ') - 0x1f1)); \
+	[ $$((0x1f1 + hlen)) -le $$((0x2d0)) ] || { \
+		printf "%s: setup header ends at 0x%x, over the e820 table of the zero page (0x2d0)\n" \
+			"$@" $$((0x1f1 + hlen)) >&2; exit 1; }; \
 	dd if=$@ of=$@.hdr bs=1 skip=$$((0x1f1)) count=$$hlen status=none && \
 	dd if=$@ of=$@.pm bs=512 skip=$$((setup + 1)) status=none
 	$(TARGET_CROSS)gcc -m32 -c -o $@.o $(FORTIGATE_STUB_DEFS) \

@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/gpio/fortinet,fsoc3-gpio.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Fortinet FortiSOC3 GPIO block
+title: Fortinet FortiSOC3 and FortiSOC4 GPIO block
 
 maintainers:
   - Radeon24 <Radeon24@users.noreply.github.com>
@@ -23,9 +23,16 @@ description: |
   lines, PHY and switch resets): such lines are listed in
   gpio-reserved-ranges. No interrupt line of the block is known.
 
+  The FortiSOC4 has the same block in its NP6XLite, at physical address
+  0xf501f500 (fortinet,fsoc4-gpio). Its driver registers it read only:
+  no line is driven, made an output or an input, apart from the lines of
+  fortinet,output-lines.
+
 properties:
   compatible:
-    const: fortinet,fsoc3-gpio
+    enum:
+      - fortinet,fsoc3-gpio
+      - fortinet,fsoc4-gpio
 
   reg:
     maxItems: 1
@@ -42,6 +49,12 @@ properties:
 
   gpio-line-names:
     maxItems: 32
+
+  fortinet,output-lines:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      fortinet,fsoc4-gpio only. Bit n set for each line n that may be
+      driven (front panel LEDs); the other lines stay read only.
 
 patternProperties:
   "-hog(-[0-9]+)?$":

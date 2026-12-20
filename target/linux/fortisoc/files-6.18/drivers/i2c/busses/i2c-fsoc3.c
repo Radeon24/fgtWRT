@@ -31,17 +31,35 @@
  * zero-length messages (no SMBus quick command): the bus can
  * be scanned with "i2cdetect -r" and registers read with i2cget, nothing
  * can be written to a device (module parameter "allow_write" to lift it).
+ * One exception, by the device tree only: "fortinet,mux-select" lists the
+ * addresses of I2C multiplexers (PCA9542 of the FortiGate 80F, in front of
+ * its two SFP cages) whose one-byte control register may be written alone
+ * in a transfer, with a value of 0 to 7 (channel select and enable, no
+ * other register behind it): what i2c-mux-pca954x writes. Nothing else of
+ * those devices nor of the devices behind them can be written.
+ *
+ * FortiSOC4 (FortiGate 40F, fortinet,fsoc4-i2c): same controllers. The
+ * SCL widths of the FortiSOC3 are values of its board firmware for its
+ * own input clock; on the FortiSOC4 they are derived from the input clock
+ * given by the device tree (fixed clock, 504 MHz on the stock device
+ * tree) and from the bus rate ("clock-frequency", at most and by default
+ * 100 kHz): each half period lasts at least 5 us, above the low (4.7 us)
+ * and high (4.0 us) minimums of the standard mode. A slower input clock
+ * than described only makes SCL slower. The widths found at probe are
+ * logged before the reset.
  */
 
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/i2c.h>
+#include <linux/math.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 
 #define FSOC3_I2C_DATA		0x00
 #define FSOC3_I2C_CTL0		0x08
@@ -72,6 +90,22 @@
 #define FSOC3_I2C_WL_VAL	0x29c
 #define FSOC3_I2C_WH_VAL	0x2f2
 
+/* FortiSOC4: standard mode only, widths from the input clock */
+#define FSOC4_I2C_MAX_HZ	100000
+#define FSOC4_I2C_WIDTH_MAX	0xffff
+
+/* fortinet,mux-select: at most this many mux addresses, values 0..7 */
+#define FSOC3_I2C_MUX_MAX	4
+#define FSOC3_I2C_MUX_SEL_MAX	0x07
+
+struct fsoc3_i2c_data {
+	bool widths_from_clock;
+};
+
+static const struct fsoc3_i2c_data fsoc4_i2c_data = {
+	.widths_from_clock = true,
+};
+
 static bool allow_write;
 module_param(allow_write, bool, 0444);
 MODULE_PARM_DESC(allow_write, "Allow writes to I2C devices (default: register pointer of a read only)");
@@ -82,7 +116,34 @@ struct fsoc3_i2c {
 	struct i2c_adapter adap;
 	struct completion xfer_done;
 	struct completion stop_done;
+	u16 wl;
+	u16 wh;
+	u8 mux[FSOC3_I2C_MUX_MAX];
+	unsigned int nmux;
 };
+
+/*
+ * Read-only guard (allow_write off) for write message <i> of a transfer:
+ * only the one-byte register pointer of a read of the same device that
+ * follows it, or, alone in its transfer, the one-byte control register of
+ * a mux of fortinet,mux-select with a value of 0..7. Pure (harness).
+ */
+static bool fsoc3_i2c_write_ok(const struct i2c_msg *msgs, int num, int i,
+			       const u8 *mux, unsigned int nmux)
+{
+	unsigned int j;
+
+	if (msgs[i].len == 1 && i + 1 < num && (msgs[i + 1].flags & I2C_M_RD) &&
+	    msgs[i + 1].addr == msgs[i].addr)
+		return true;
+	if (num != 1 || i != 0 || msgs[i].len != 1 ||
+	    msgs[i].buf[0] > FSOC3_I2C_MUX_SEL_MAX)
+		return false;
+	for (j = 0; j < nmux && j < FSOC3_I2C_MUX_MAX; j++)
+		if (msgs[i].addr == mux[j])
+			return true;
+	return false;
+}
 
 static void fsoc3_i2c_set8(struct fsoc3_i2c *priv, unsigned int reg, u8 clr, u8 set)
 {
@@ -125,8 +186,36 @@ static void fsoc3_i2c_reset(struct fsoc3_i2c *priv)
 		;
 	WARN_ON(!retries);
 
-	writew(FSOC3_I2C_WL_VAL, priv->base + FSOC3_I2C_WL);
-	writew(FSOC3_I2C_WH_VAL, priv->base + FSOC3_I2C_WH);
+	writew(priv->wl, priv->base + FSOC3_I2C_WL);
+	writew(priv->wh, priv->base + FSOC3_I2C_WH);
+}
+
+/* FortiSOC4: each half of the SCL period from the input clock */
+static int fsoc4_i2c_widths(struct fsoc3_i2c *priv, struct clk *clk)
+{
+	unsigned long rate = clk ? clk_get_rate(clk) : 0;
+	u32 bus_hz = FSOC4_I2C_MAX_HZ;
+	u64 width;
+
+	if (!rate)
+		return dev_err_probe(priv->dev, -EINVAL, "no input clock rate\n");
+
+	of_property_read_u32(priv->dev->of_node, "clock-frequency", &bus_hz);
+	if (!bus_hz || bus_hz > FSOC4_I2C_MAX_HZ)
+		return dev_err_probe(priv->dev, -EINVAL,
+				     "bus rate %u Hz refused (standard mode only)\n",
+				     bus_hz);
+
+	width = DIV_ROUND_UP_ULL((u64)rate, 2ULL * bus_hz);
+	if (width > FSOC4_I2C_WIDTH_MAX)
+		return dev_err_probe(priv->dev, -EINVAL,
+				     "SCL width %llu out of range\n", width);
+
+	priv->wl = width;
+	priv->wh = width;
+	dev_info(priv->dev, "input clock %lu Hz, bus %u Hz: wl = wh = %#06x\n",
+		 rate, bus_hz, priv->wh);
+	return 0;
 }
 
 static void fsoc3_i2c_stop(struct fsoc3_i2c *priv)
@@ -214,21 +303,25 @@ static int fsoc3_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	struct fsoc3_i2c *priv = i2c_get_adapdata(adap);
 	int i, ret;
 
-	/* 7-bit addresses only: a 10-bit one would reach another device */
+	/*
+	 * 7-bit addresses only: a 10-bit one would reach another device.
+	 * No I2C_M_RECV_LEN (SMBus block read, block process call): the
+	 * length byte is not used to extend the message, the caller would
+	 * get a buffer that was never filled. The SMBus emulation of the
+	 * core sends such a message whatever the functionality says.
+	 */
 	for (i = 0; i < num; i++)
-		if (msgs[i].flags & I2C_M_TEN)
+		if (msgs[i].flags & (I2C_M_TEN | I2C_M_RECV_LEN))
 			return -EOPNOTSUPP;
 
 	/*
 	 * Read-only guard: a write only as the register pointer of a read
-	 * of the same device
+	 * of the same device, or as the control register of a listed mux
 	 */
 	for (i = 0; i < num && !allow_write; i++) {
 		if (msgs[i].flags & I2C_M_RD)
 			continue;
-		if (msgs[i].len != 1 || i + 1 >= num ||
-		    !(msgs[i + 1].flags & I2C_M_RD) ||
-		    msgs[i + 1].addr != msgs[i].addr) {
+		if (!fsoc3_i2c_write_ok(msgs, num, i, priv->mux, priv->nmux)) {
 			dev_warn_ratelimited(priv->dev,
 					     "write to %#04x refused (read-only)\n",
 					     msgs[i].addr);
@@ -248,9 +341,13 @@ static int fsoc3_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
 	return num;
 }
 
+/* No quick command, no SMBus block read nor block process call */
 static u32 fsoc3_i2c_func(struct i2c_adapter *adap)
 {
-	return I2C_FUNC_I2C | (I2C_FUNC_SMBUS_EMUL & ~I2C_FUNC_SMBUS_QUICK);
+	return I2C_FUNC_I2C |
+	       (I2C_FUNC_SMBUS_EMUL & ~(I2C_FUNC_SMBUS_QUICK |
+					I2C_FUNC_SMBUS_READ_BLOCK_DATA |
+					I2C_FUNC_SMBUS_BLOCK_PROC_CALL));
 }
 
 static const struct i2c_algorithm fsoc3_i2c_algo = {
@@ -278,9 +375,38 @@ static irqreturn_t fsoc3_i2c_stop_irq(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
+/* fortinet,mux-select: addresses of the muxes whose control register may be written */
+static int fsoc3_i2c_mux_select(struct fsoc3_i2c *priv)
+{
+	u32 a[FSOC3_I2C_MUX_MAX];
+	int n, i, ret;
+
+	n = device_property_count_u32(priv->dev, "fortinet,mux-select");
+	if (n == -EINVAL)
+		return 0;	/* absent */
+	if (n <= 0 || n > FSOC3_I2C_MUX_MAX)
+		return dev_err_probe(priv->dev, -EINVAL,
+				     "fortinet,mux-select: 1 to %d addresses\n",
+				     FSOC3_I2C_MUX_MAX);
+	ret = device_property_read_u32_array(priv->dev, "fortinet,mux-select", a, n);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++) {
+		if (a[i] < 0x08 || a[i] > 0x77)
+			return dev_err_probe(priv->dev, -EINVAL,
+					     "fortinet,mux-select: address %#x\n", a[i]);
+		priv->mux[i] = a[i];
+		dev_info(priv->dev, "mux control register at %#04x writable (values 0-%u)\n",
+			 a[i], FSOC3_I2C_MUX_SEL_MAX);
+	}
+	priv->nmux = n;
+	return 0;
+}
+
 static int fsoc3_i2c_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct fsoc3_i2c_data *data = of_device_get_match_data(dev);
 	struct fsoc3_i2c *priv;
 	struct clk *clk;
 	int irq, ret;
@@ -297,6 +423,18 @@ static int fsoc3_i2c_probe(struct platform_device *pdev)
 	clk = devm_clk_get_optional_enabled(dev, NULL);
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
+
+	priv->wl = FSOC3_I2C_WL_VAL;
+	priv->wh = FSOC3_I2C_WH_VAL;
+	if (data && data->widths_from_clock) {
+		ret = fsoc4_i2c_widths(priv, clk);
+		if (ret)
+			return ret;
+	}
+
+	ret = fsoc3_i2c_mux_select(priv);
+	if (ret)
+		return ret;
 
 	init_completion(&priv->xfer_done);
 	init_completion(&priv->stop_done);
@@ -358,6 +496,7 @@ static void fsoc3_i2c_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id fsoc3_i2c_of_match[] = {
+	{ .compatible = "fortinet,fsoc4-i2c", .data = &fsoc4_i2c_data },
 	{ .compatible = "fortinet,fsoc3-i2c" },
 	{ }
 };

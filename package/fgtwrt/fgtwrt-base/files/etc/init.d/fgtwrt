@@ -12,7 +12,15 @@
 # management port: the mode ("off", "console" or "network") selects a
 # preset of the usbgadget package (section "fgtwrt" of
 # /etc/config/usbgadget); "console" adds a login on /dev/ttyGS0,
-# "network" brings up the static interface "usb" (usb0, outside lan).
+# "network" brings up the static interface "usb" (usb0, outside lan),
+# created with its firewall zone and DHCP server in that mode only and
+# removed in the others (usb0 is also the name the kernel gives to a USB
+# network adapter on the host port: in the "off" mode it must not land in
+# a zone that accepts input).
+# Driver parameters (/usr/libexec/fgtwrt-params, catalogs in
+# /usr/share/fgtwrt/params): the values a driver takes at run time are
+# written at start and on reload, the others are given to the module at
+# the next boot.
 
 START=19
 STOP=90
@@ -210,6 +218,60 @@ fan_start() {
 	esac
 }
 
+# Interface "usb" of the "network" mode: static 192.168.2.1/24 on usb0,
+# a DHCP server, and the zone "usb" (input accepted, no forwarding). Made
+# when the mode is "network" and the interface does not exist yet; removed
+# in the other modes, only when this service made it (fgtwrt.usb.managed).
+usb_net() {
+	local mode="$1" changed=
+
+	if [ "$mode" = network ]; then
+		[ -z "$(uci -q get network.usb)" ] || return 0
+		uci set network.usb=interface
+		uci set network.usb.proto=static
+		uci set network.usb.device=usb0
+		uci set network.usb.ipaddr=192.168.2.1
+		uci set network.usb.netmask=255.255.255.0
+		# a dhcp section "usb" made by hand is kept as it is
+		if [ -z "$(uci -q get dhcp.usb)" ]; then
+			uci set dhcp.usb=dhcp
+			uci set dhcp.usb.interface=usb
+			uci set dhcp.usb.start=100
+			uci set dhcp.usb.limit=50
+			uci set dhcp.usb.leasetime=1h
+			uci set fgtwrt.usb.managed_dhcp=1
+		else
+			uci set fgtwrt.usb.managed_dhcp=0
+			logger -t fgtwrt "usb: dhcp section usb kept as it is"
+		fi
+		uci -q delete firewall.fgtwrt_usb
+		uci set firewall.fgtwrt_usb=zone
+		uci set firewall.fgtwrt_usb.name=usb
+		uci add_list firewall.fgtwrt_usb.network=usb
+		uci set firewall.fgtwrt_usb.input=ACCEPT
+		uci set firewall.fgtwrt_usb.output=ACCEPT
+		uci set firewall.fgtwrt_usb.forward=REJECT
+		uci set fgtwrt.usb.managed=1
+		changed=1
+	elif [ "$(uci -q get fgtwrt.usb.managed)" = 1 ]; then
+		uci -q delete network.usb
+		# only the dhcp section this service made (an older one: managed alone)
+		[ "$(uci -q get fgtwrt.usb.managed_dhcp)" = 0 ] || uci -q delete dhcp.usb
+		uci -q delete firewall.fgtwrt_usb
+		uci -q delete fgtwrt.usb.managed
+		uci -q delete fgtwrt.usb.managed_dhcp
+		changed=1
+	fi
+	[ -n "$changed" ] || return 0
+	uci commit network
+	uci commit dhcp
+	uci commit firewall
+	uci commit fgtwrt
+	logger -t fgtwrt "usb: interface usb $([ "$mode" = network ] && echo added || echo removed)"
+	[ -x /sbin/reload_config ] && /sbin/reload_config
+	return 0
+}
+
 # Gadget of the USB management port. The usbgadget configuration is only
 # rewritten when the mode changes; usbgadget is restarted then, unless it
 # has not run yet (first boot: it starts after this service).
@@ -228,6 +290,7 @@ usb_start() {
 		;;
 	esac
 	preset="$(fgtwrt_usb_preset "$mode")"
+	usb_net "$mode"
 
 	want=
 	if [ -n "$preset" ]; then
@@ -264,7 +327,13 @@ usb_start() {
 	procd_close_instance
 }
 
+params_apply() {
+	[ -x /usr/libexec/fgtwrt-params ] || return 0
+	/usr/libexec/fgtwrt-params apply 2>&1 | logger -t fgtwrt
+}
+
 start_service() {
+	params_apply
 	config_load fgtwrt
 	fan_start
 	usb_start

@@ -6,7 +6,16 @@
 through the `fgtwrt` service. `luci-app-fgtwrt` adds System → fgtWRT to
 LuCI: an overview, and the fan and USB management port pages on the
 models that have them. Both are in the image of every published FortiGate
-profile (60D, 90D, 60E; the 100D profile when its subtarget is merged).
+profile (60D, 90D, 60E, the FortiSOC4 boards: 40F and its variants, 80F;
+the 100D profile when its subtarget is merged).
+
+As on any OpenWrt, root has no password on a fresh image: set one at the
+first login (`passwd`, or System → Administration), before the appliance
+is connected to anything else. A LuCI account given the ACL of
+`luci-app-fgtwrt` can change the driver parameters of the catalogs within
+their bounds (the watchdog action, the credit of the random number
+generator, the clock writes, test switches of the Expert tab): give it to
+administrators only.
 
 ## Fan (FortiGate 100D)
 
@@ -96,7 +105,13 @@ sets it again at the next reset.
   static interface `usb` (192.168.2.1/24 by default), apart from `lan`,
   with its own firewall zone `usb` (input accepted, no forwarding) and a
   DHCP server. The interface is named `usb`, not `mgmt`, because some
-  models already have an Ethernet port named mgmt.
+  models already have an Ethernet port named mgmt. The service creates
+  the interface, the zone and the DHCP server when this mode is chosen,
+  and removes them when another mode is chosen (`fgtwrt.usb.managed`
+  marks them as its own; an interface `usb` made by hand is left alone).
+  In the other modes nothing accepts input on `usb0`, which is also the
+  name the kernel gives to a USB network adapter (phone tethering, LTE
+  stick) plugged into the host port.
 
 The service writes the section `fgtwrt` of `/etc/config/usbgadget` when
 the mode changes. The modes need the preset package of the mode and a
@@ -120,3 +135,77 @@ GPIO line is known for: ALARM on the 60D, HA and ALARM on the 90D
 The overview shows the offload parameters of the network processor
 driver (`/sys/module/<driver>/parameters/`), read only. LuCI never sets
 them.
+
+## Wireless (FortiWiFi 40F and 40F-3G4G)
+
+The radio (QCA9984, `radio0`) starts with no access point: the default
+wireless configuration has no SSID nor key and leaves its interface
+disabled. The image sets no regulatory country: the radio follows the
+one of its board data. Set the country of use before enabling the radio,
+then give the interface an SSID, an encryption and a key and enable it
+(LuCI: Network → Wireless, or):
+
+    fwf40f-wifi-country FR        # the country of use, ISO 3166-1 alpha-2
+    uci set wireless.default_radio0.ssid='<ssid>'
+    uci set wireless.default_radio0.encryption='sae-mixed'
+    uci set wireless.default_radio0.key='<passphrase>'
+    uci set wireless.default_radio0.disabled='0'
+    uci commit wireless
+    wifi reload
+
+`fwf40f-wifi-country` sets the country of the radios already configured
+and the one a radio configured later gets (its driver binds
+asynchronously at boot); `uci set wireless.radio0.country=<CC>` does the
+former only. Lines 10 and 12 of the GPIO block, likely the WiFi and
+3G/4G LEDs, are exported as `/sys/class/gpio/led-line10` and
+`led-line12`, left high as the boot loader leaves them, until their
+mapping is established.
+
+## Driver parameters
+
+`/usr/share/fgtwrt/params/<section>.json` lists the parameters of one
+kernel module (FortiSOC4: `np6xlite`, `hpe`, `watchdog`, `rtc`, `rng`,
+`usb_host`, `pcie`, `i2c`): type, default of the image, bounds, level
+(`basic`, or `expert` for diagnostic and test parameters) and how a value
+applies. The options of section `<section>` of `/etc/config/fgtwrt`
+override the defaults; an absent section or option changes nothing.
+
+    uci set fgtwrt.np6xlite=params
+    uci set fgtwrt.np6xlite.ft_mtu_max=1500
+    uci commit fgtwrt
+    /etc/init.d/fgtwrt reload        # or Save & Apply in LuCI
+    /usr/libexec/fgtwrt-params status
+
+- `live`: the driver reads the value at each use; written to
+  `/sys/module/<module>/parameters/<name>` at start and reload (only when
+  it differs), and put back to the default when the option is removed.
+- `load`: taken when the module loads; the value goes to a block of
+  `/etc/modules.conf` (kmodloader) and applies at the next boot. LuCI
+  marks it "restart required" until then. `live` values are in the block
+  too, so that they hold from the load of the module.
+- `devlink`: a parameter or a trap policer of the devlink instance of
+  the device the module drives (section `hpe`: `hpe_shaper` and the
+  thresholds of the 12 packet types of the host protection engine of the
+  NP6XLite, `hpe_<type>_rate`, packets/s), set with the `devlink` tool at
+  start and reload (only when it differs) and put back to the default
+  when the option is removed; the driver forgets them at boot, the
+  service sets them again. The section is ignored without the `devlink`
+  tool or the instance. A board whose driver keeps the engine read only
+  refuses the writes (logged).
+- `boot` (module loaded before the configuration is mounted), `image`
+  (option set by `/etc/modules.d` of the image, which comes after
+  `/etc/modules.conf`) and `cmdline` (driver built into the kernel): shown,
+  not settable.
+
+The default of a parameter of a driver built into the kernel is the
+value the kernel command line gives it (`<module>.<name>=`), if any: on
+FortiSOC4, `rtc.allow_write` (Expert tab) defaults to on, as the command
+line of the image sets it; setting it to 0 stops the writes to the
+battery-backed clock at once, removing the option turns them on again.
+
+A value out of the bounds of the catalog is ignored and logged
+(`logread -e fgtwrt`); a section whose module is not loaded is ignored.
+`/etc/modules.conf` is a configuration file of ubox: `sysupgrade` keeps
+it with the block. In failsafe mode the overlay is not mounted, so the
+modules load with the defaults of the image. A new driver adds its
+catalog; nothing else changes.

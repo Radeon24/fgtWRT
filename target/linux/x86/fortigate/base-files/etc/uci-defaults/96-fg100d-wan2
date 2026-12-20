@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiGate 100D: wan2, the second WAN of /etc/board.d/02_network (DHCP
+# client), goes into the wan zone of the firewall (input rejected,
+# masquerading), as wan1. Left out of every zone, its input would only be
+# rejected by the default policy, with no masquerading of what leaves by
+# it. Nothing is done when wan2 is not that DHCP interface or is already
+# in a zone.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = fortinet,fg100d ] || exit 0
+[ "$(uci -q get network.wan2.proto)" = dhcp ] || exit 0
+
+i=0
+wan=
+while name="$(uci -q get "firewall.@zone[$i].name")"; do
+	case " $(uci -q get "firewall.@zone[$i].network") " in
+	*" wan2 "*) exit 0 ;;
+	esac
+	[ "$name" = wan ] && [ -z "$wan" ] && wan=$i
+	i=$((i + 1))
+done
+[ -n "$wan" ] || exit 0
+uci add_list "firewall.@zone[$wan].network=wan2"
+uci commit firewall
+exit 0

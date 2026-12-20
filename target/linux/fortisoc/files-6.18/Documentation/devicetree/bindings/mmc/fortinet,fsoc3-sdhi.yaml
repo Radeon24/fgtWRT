@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/mmc/fortinet,fsoc3-sdhi.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Fortinet FortiSOC3 SD/MMC host interface
+title: Fortinet FortiSOC3 and FortiSOC4 SD/MMC host interface
 
 maintainers:
   - Radeon24 <Radeon24@users.noreply.github.com>
@@ -16,10 +16,23 @@ description:
 
 allOf:
   - $ref: mmc-controller.yaml#
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: fortinet,fsoc4-sdhi
+    then:
+      properties:
+        fortinet,sysmgr: false
 
 properties:
   compatible:
-    const: fortinet,fsoc3-sdhi
+    oneOf:
+      - const: fortinet,fsoc3-sdhi
+      - items:
+          - const: fortinet,fsoc4-sdhi
+          - const: fortinet,fsoc3-sdhi
 
   reg:
     maxItems: 1
@@ -34,6 +47,11 @@ properties:
 
   resets:
     maxItems: 1
+
+  fortinet,sysmgr:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      System manager of the FortiSOC4, holding bits tied to this controller.
 
   fortinet,force-ro:
     type: boolean

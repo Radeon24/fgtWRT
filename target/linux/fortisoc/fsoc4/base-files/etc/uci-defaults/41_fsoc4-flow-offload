@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# FortiSOC4 devices: flow offload of the firewall enabled by default,
+# software and hardware (the NP6XLite takes the established routed, NAT
+# and IPv6 flows from the nftables flowtable). Shown and changed in
+# LuCI (Network > Firewall > General Settings, "Routing/NAT Offloading")
+# or with:
+#   uci set firewall.@defaults[0].flow_offloading_hw='0'   # software only
+#   uci set firewall.@defaults[0].flow_offloading='0'      # none
+#   uci commit firewall; service firewall restart
+# Done once per configuration: the marker below is kept across a
+# sysupgrade (/lib/upgrade/keep.d/fsoc4-flow-offload), so a choice of the
+# operator, including offload turned off in LuCI (which deletes the
+# options), is never changed. A flow_offloading option already present
+# is left as it is.
+MARK=/etc/fsoc4-flow-offload
+[ ! -e "$MARK" ] || exit 0
+[ "$(uci -q get firewall.@defaults[0])" = defaults ] || exit 0
+
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
+	uci -q set firewall.@defaults[0].flow_offloading='1'
+	[ -n "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" ] ||
+		uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+	uci -q commit firewall
+fi
+echo "flow offload default applied; delete this file to apply it again" > "$MARK"
+exit 0

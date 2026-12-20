@@ -1,0 +1,498 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] mmc: renesas_sdhi: FortiSOC4: quiet the controller before its interrupt
+
+The interrupt line of the eMMC controller of the FortiSOC4 is up as soon
+as the kernel starts, and stays up once the controller is reset, every
+source masked and every status cleared. Report the line after each of
+these steps, and set the bits of the system manager tied to this
+controller one at a time, those of its first register last, with the
+line reported after each. A line state that cannot be read is reported
+with its error code. Every register access is done in 32 bits.
+
+A line nothing clears is disabled after a bounded number of interrupts,
+with a report on the console; the status of the controller, which keeps
+working, is then polled from a timer instead, so that the card still
+comes up. Once the guard is off, at removal or after a failed probe,
+the handler no longer claims the line.
+Register sequence established by observation for interoperability.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/drivers/mmc/host/renesas_sdhi_core.c
++++ b/drivers/mmc/host/renesas_sdhi_core.c
+@@ -20,8 +20,12 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/interrupt.h>
+ #include <linux/iopoll.h>
++#include <linux/irq.h>
+ #include <linux/kernel.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/mmc/host.h>
+ #include <linux/mmc/mmc.h>
+ #include <linux/mmc/slot-gpio.h>
+@@ -31,6 +35,7 @@
+ #include <linux/platform_data/tmio.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
++#include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/regulator/driver.h>
+ #include <linux/regulator/of_regulator.h>
+@@ -600,6 +605,263 @@
+ 		writel(~0U, host->ctl + masks[i]);
+ }
+ 
++/*
++ * FortiSOC4: registers, as byte offsets of the controller. The internal DMAC
++ * is never used here; its status is quieted too, as it may share the line.
++ */
++#define FSOC4_INFO1		0x070
++#define FSOC4_INFO2		0x078
++#define FSOC4_INFO1_MASK	0x080
++#define FSOC4_INFO2_MASK	0x088
++#define FSOC4_SDIO_STATUS	0x0d8
++#define FSOC4_SDIO_MASK		0x0e0
++#define FSOC4_CLK_CTL		0x0a0
++#define FSOC4_RESET		0x380
++#define FSOC4_HOST_MODE		0x390
++#define FSOC4_DM_RST		0x830
++/*
++ * Bits 9 and 8 reset the two transfer channels, as on the rest of the family.
++ * Bit 0 has no counterpart there and its effect here is still unmeasured: it
++ * is cycled with the two others, the same way as the reset seen on this
++ * controller, and the register is part of the state dump.
++ */
++#define FSOC4_DM_RST_ALL	0x301
++#define FSOC4_DM_INFO1		0x840
++#define FSOC4_DM_INFO1_MASK	0x848
++#define FSOC4_DM_INFO2		0x850
++#define FSOC4_DM_INFO2_MASK	0x858
++
++/*
++ * Interrupt line guard: a level line that nothing can clear would keep the
++ * only CPU in hard interrupt context for ever. The budget stays above what the
++ * card can cause: three interrupts per block on single block reads at 12.5 MHz
++ * are about 3100 per window, data interrupts alone at 25 MHz about 2600.
++ */
++#define FSOC4_IRQ_WINDOW	(HZ / 10)
++#define FSOC4_IRQ_BUDGET	5000
++#define FSOC4_IRQ_IDLE_BUDGET	200
++
++/* State of the line at the GIC: 0 or 1, or a negative error code */
++static int renesas_sdhi_fsoc4_line(int irq)
++{
++	bool line = false;
++	int ret;
++
++	ret = irq_get_irqchip_state(irq, IRQCHIP_STATE_PENDING, &line);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++	return line;
++}
++
++/*
++ * A state that could not be read is shown as "?(error)", never as a level,
++ * so that it cannot be taken for a step that brought the line down.
++ */
++struct fsoc4_line_str {
++	char s[16];
++};
++
++static const char *renesas_sdhi_fsoc4_line_str(struct fsoc4_line_str *buf,
++					       int line, bool with_ret)
++{
++	if (line < 0)
++		snprintf(buf->s, sizeof(buf->s), "?(%d)", line);
++	else
++		snprintf(buf->s, sizeof(buf->s), with_ret ? "%d(0)" : "%d", line);
++	return buf->s;
++}
++
++static void renesas_sdhi_fsoc4_dump(struct tmio_mmc_host *host, int irq,
++				    const char *when)
++{
++	struct fsoc4_line_str ls;
++
++	dev_info(&host->pdev->dev,
++		 "fsoc4 %s: line %s info %#x %#x mask %#x %#x dm rst %#x info %#x %#x mask %#x %#x sdio %#x mask %#x clk %#x mode %#x\n",
++		 when,
++		 renesas_sdhi_fsoc4_line_str(&ls, renesas_sdhi_fsoc4_line(irq),
++					     true),
++		 readl(host->ctl + FSOC4_INFO1), readl(host->ctl + FSOC4_INFO2),
++		 readl(host->ctl + FSOC4_INFO1_MASK),
++		 readl(host->ctl + FSOC4_INFO2_MASK),
++		 readl(host->ctl + FSOC4_DM_RST),
++		 readl(host->ctl + FSOC4_DM_INFO1),
++		 readl(host->ctl + FSOC4_DM_INFO2),
++		 readl(host->ctl + FSOC4_DM_INFO1_MASK),
++		 readl(host->ctl + FSOC4_DM_INFO2_MASK),
++		 readl(host->ctl + FSOC4_SDIO_STATUS),
++		 readl(host->ctl + FSOC4_SDIO_MASK),
++		 readl(host->ctl + FSOC4_CLK_CTL),
++		 readl(host->ctl + FSOC4_HOST_MODE));
++}
++
++/* Registers of the system manager tied to this controller */
++#define FSOC4_SM_MMC0		0x188
++#define FSOC4_SM_MMC1		0x1a8
++#define FSOC4_SM_MMC2		0x1b0
++#define FSOC4_SM_MMC3		0x1fc
++
++/*
++ * What the function of these bits is has not been measured: this controller
++ * only has them set once it has been reset, and the state of the line and of
++ * the register are reported around each of them. Bits already set stay
++ * untouched. The bits of the first register, set again on every change of
++ * the bus settings, come last, on their own.
++ */
++static void renesas_sdhi_fsoc4_sysmgr(struct tmio_mmc_host *host, int irq)
++{
++	static const struct {
++		u16 reg;
++		u32 bits;
++	} steps[] = {
++		{ FSOC4_SM_MMC1, 0x00f00000 },
++		{ FSOC4_SM_MMC2, 0x10000000 },
++		{ FSOC4_SM_MMC2, 0x0103c000 },
++		{ FSOC4_SM_MMC3, 0x03030303 },
++		{ FSOC4_SM_MMC0, 0x00040004 },
++	};
++	struct device *dev = &host->pdev->dev;
++	struct fsoc4_line_str ls;
++	struct regmap *sm;
++	u32 val[4] = { }, after;
++	int i;
++
++	sm = syscon_regmap_lookup_by_phandle(dev->of_node, "fortinet,sysmgr");
++	if (IS_ERR(sm)) {
++		dev_err(dev, "fsoc4 no system manager: %ld\n", PTR_ERR(sm));
++		return;
++	}
++
++	regmap_read(sm, FSOC4_SM_MMC0, &val[0]);
++	regmap_read(sm, FSOC4_SM_MMC1, &val[1]);
++	regmap_read(sm, FSOC4_SM_MMC2, &val[2]);
++	regmap_read(sm, FSOC4_SM_MMC3, &val[3]);
++	dev_info(dev, "fsoc4 sysmgr: %#x %#x %#x %#x line %s\n",
++		 val[0], val[1], val[2], val[3],
++		 renesas_sdhi_fsoc4_line_str(&ls, renesas_sdhi_fsoc4_line(irq),
++					     false));
++
++	for (i = 0; i < ARRAY_SIZE(steps); i++) {
++		regmap_read(sm, steps[i].reg, &val[0]);
++		if ((val[0] & steps[i].bits) != steps[i].bits)
++			regmap_set_bits(sm, steps[i].reg, steps[i].bits);
++		regmap_read(sm, steps[i].reg, &after);
++		dev_info(dev, "fsoc4 sysmgr %#x set %#x: %#x -> %#x line %s\n",
++			 steps[i].reg, steps[i].bits, val[0], after,
++			 renesas_sdhi_fsoc4_line_str(&ls,
++						     renesas_sdhi_fsoc4_line(irq),
++						     false));
++	}
++}
++
++/*
++ * Bring the controller to a silent state before its line is unmasked at the
++ * GIC: the boot loader leaves it as it was, and the generic driver only
++ * resets it after requesting the interrupt. Nothing here reaches the card.
++ * The SDIO mask holds until tmio_mmc_host_probe(), whose reset writes
++ * TMIO_SDIO_MASK_ALL over it.
++ */
++static void renesas_sdhi_fsoc4_quiesce(struct tmio_mmc_host *host, int irq)
++{
++	void __iomem *ctl = host->ctl;
++	struct fsoc4_line_str ls[4];
++	int line[4];
++	u32 rst;
++
++	writel(0, ctl + FSOC4_RESET);
++	usleep_range(10000, 11000);
++	writel(1, ctl + FSOC4_RESET);
++	usleep_range(10000, 11000);
++	writel(HOST_MODE_GEN3_32BIT, ctl + FSOC4_HOST_MODE);
++	line[0] = renesas_sdhi_fsoc4_line(irq);
++
++	renesas_sdhi_fsoc3_reset(host);
++	writel(~0U, ctl + FSOC4_SDIO_MASK);
++	writel(~0U, ctl + FSOC4_INFO1_MASK);
++	writel(~0U, ctl + FSOC4_INFO2_MASK);
++	line[1] = renesas_sdhi_fsoc4_line(irq);
++
++	rst = readl(ctl + FSOC4_DM_RST);
++	writel(rst & ~FSOC4_DM_RST_ALL, ctl + FSOC4_DM_RST);
++	writel(rst | FSOC4_DM_RST_ALL, ctl + FSOC4_DM_RST);
++	line[2] = renesas_sdhi_fsoc4_line(irq);
++
++	writel(0, ctl + FSOC4_DM_INFO1);
++	writel(0, ctl + FSOC4_DM_INFO2);
++	writel(TMIO_STAT_ALWAYS_SET_27 & 0xffff, ctl + FSOC4_INFO1);
++	writel(TMIO_STAT_ALWAYS_SET_27 >> 16, ctl + FSOC4_INFO2);
++	line[3] = renesas_sdhi_fsoc4_line(irq);
++
++	host->sdcard_irq_mask = host->sdcard_irq_mask_all;
++	dev_info(&host->pdev->dev,
++		 "fsoc4 steps: reset %s masks %s dmac %s ack %s\n",
++		 renesas_sdhi_fsoc4_line_str(&ls[0], line[0], false),
++		 renesas_sdhi_fsoc4_line_str(&ls[1], line[1], false),
++		 renesas_sdhi_fsoc4_line_str(&ls[2], line[2], false),
++		 renesas_sdhi_fsoc4_line_str(&ls[3], line[3], false));
++}
++
++/*
++ * A line that stays up leaves the controller itself working: its status can be
++ * polled. Fast during a request (a block takes 340 us on four lines at 12 MHz),
++ * slowly otherwise. The timer runs in hard interrupt context, as a handler does.
++ */
++#define FSOC4_POLL_BUSY_NS	(200 * NSEC_PER_USEC)
++#define FSOC4_POLL_IDLE_NS	(2 * NSEC_PER_MSEC)
++
++static enum hrtimer_restart renesas_sdhi_fsoc4_poll(struct hrtimer *timer)
++{
++	struct renesas_sdhi *priv = container_of(timer, struct renesas_sdhi,
++						 fsoc4_poll);
++	struct tmio_mmc_host *host = priv->fsoc4_host;
++
++	tmio_mmc_irq(0, host);
++	hrtimer_forward_now(timer, ns_to_ktime(IS_ERR_OR_NULL(READ_ONCE(host->mrq)) ?
++					       FSOC4_POLL_IDLE_NS :
++					       FSOC4_POLL_BUSY_NS));
++	return HRTIMER_RESTART;
++}
++
++static irqreturn_t renesas_sdhi_fsoc4_irq(int irq, void *devid)
++{
++	struct tmio_mmc_host *host = devid;
++	struct renesas_sdhi *priv = host_to_priv(host);
++	unsigned long now = jiffies;
++
++	/* Line left up after a failed probe or at removal: not ours to handle */
++	if (READ_ONCE(priv->fsoc4_storm))
++		return IRQ_NONE;
++
++	if (!priv->fsoc4_irq_total++)
++		renesas_sdhi_fsoc4_dump(host, irq, "first irq");
++
++	if (time_after(now, priv->fsoc4_irq_start + FSOC4_IRQ_WINDOW)) {
++		priv->fsoc4_irq_start = now;
++		priv->fsoc4_irq_window = 0;
++	}
++
++	if (IS_ERR_OR_NULL(READ_ONCE(host->mrq)))
++		priv->fsoc4_irq_idle++;
++	else
++		priv->fsoc4_irq_idle = 0;
++
++	if (++priv->fsoc4_irq_window > FSOC4_IRQ_BUDGET ||
++	    priv->fsoc4_irq_idle > FSOC4_IRQ_IDLE_BUDGET) {
++		priv->fsoc4_storm = true;
++		disable_irq_nosync(irq);
++		dev_err(&host->pdev->dev,
++			"fsoc4 interrupt storm: line disabled after %lu interrupts (%u idle)\n",
++			priv->fsoc4_irq_total, priv->fsoc4_irq_idle);
++		renesas_sdhi_fsoc4_dump(host, irq, "storm");
++		hrtimer_start(&priv->fsoc4_poll, ns_to_ktime(FSOC4_POLL_BUSY_NS),
++			      HRTIMER_MODE_REL);
++		dev_info(&host->pdev->dev, "fsoc4 polling the status\n");
++		return IRQ_HANDLED;
++	}
++
++	return tmio_mmc_irq(irq, devid);
++}
++
+ /* only populated for TMIO_MMC_MIN_RCAR2 */
+ static void renesas_sdhi_reset(struct tmio_mmc_host *host, bool preserve)
+ {
+@@ -1161,6 +1423,8 @@
+ 			priv->clkh = clk_get_parent(clk_get_parent(priv->clk));
+ 
+ 		priv->fsoc3 = !!(of_data->sdhi_flags & SDHI_FLAG_FSOC3);
++		priv->fsoc4 = !!(of_data->sdhi_flags & SDHI_FLAG_FSOC4);
++		host->regs_32bit = priv->fsoc4;
+ 	}
+ 
+ 	/* State left by the boot loader, before any write (32-bit reads) */
+@@ -1171,6 +1435,8 @@
+ 			 readl(host->ctl + 0x398), readl(host->ctl + 0xa0),
+ 			 readl(host->ctl + 0x90), readl(host->ctl + 0x70),
+ 			 readl(host->ctl + 0x78), readl(host->ctl + 0x08));
++	if (priv->fsoc4)
++		renesas_sdhi_fsoc4_dump(host, platform_get_irq(pdev, 0), "before");
+ 
+ 	host->write16_hook = renesas_sdhi_write16_hook;
+ 	host->clk_enable = renesas_sdhi_clk_enable;
+@@ -1329,7 +1595,20 @@
+ 			goto edisclk;
+ 		}
+ 
+-		ret = devm_request_irq(&pdev->dev, irq, tmio_mmc_irq, 0,
++		if (priv->fsoc4) {
++			renesas_sdhi_fsoc4_quiesce(host, irq);
++			renesas_sdhi_fsoc4_sysmgr(host, irq);
++			renesas_sdhi_fsoc4_dump(host, irq, "quiet");
++			priv->fsoc4_host = host;
++			hrtimer_setup(&priv->fsoc4_poll,
++				      renesas_sdhi_fsoc4_poll, CLOCK_MONOTONIC,
++				      HRTIMER_MODE_REL);
++			priv->fsoc4_irq_start = jiffies;
++		}
++
++		ret = devm_request_irq(&pdev->dev, irq,
++				       priv->fsoc4 ? renesas_sdhi_fsoc4_irq :
++						     tmio_mmc_irq, 0,
+ 				       dev_name(&pdev->dev), host);
+ 		if (ret)
+ 			goto edisclk;
+@@ -1339,12 +1618,19 @@
+ 	if (ret < 0)
+ 		goto edisclk;
+ 
++	if (priv->fsoc4)
++		renesas_sdhi_fsoc4_dump(host, irq, "probed");
++
+ 	dev_info(&pdev->dev, "%s base at %pa, max clock rate %u MHz\n",
+ 		 mmc_hostname(host->mmc), &res->start, host->mmc->f_max / 1000000);
+ 
+ 	return ret;
+ 
+ edisclk:
++	if (priv->fsoc4_host) {
++		WRITE_ONCE(priv->fsoc4_storm, true);
++		hrtimer_cancel(&priv->fsoc4_poll);
++	}
+ 	if (priv->fsoc3)
+ 		dev_warn(&pdev->dev, "probe failed: %d\n", ret);
+ 	renesas_sdhi_clk_disable(host);
+@@ -1355,7 +1641,12 @@
+ void renesas_sdhi_remove(struct platform_device *pdev)
+ {
+ 	struct tmio_mmc_host *host = platform_get_drvdata(pdev);
++	struct renesas_sdhi *priv = host_to_priv(host);
+ 
++	if (priv->fsoc4_host) {
++		WRITE_ONCE(priv->fsoc4_storm, true);
++		hrtimer_cancel(&priv->fsoc4_poll);
++	}
+ 	tmio_mmc_host_remove(host);
+ 	renesas_sdhi_clk_disable(host);
+ }
+--- a/drivers/mmc/host/renesas_sdhi.h
++++ b/drivers/mmc/host/renesas_sdhi.h
+@@ -10,6 +10,7 @@
+ #define RENESAS_SDHI_H
+ 
+ #include <linux/dmaengine.h>
++#include <linux/hrtimer.h>
+ #include <linux/platform_device.h>
+ #include <linux/workqueue.h>
+ #include "tmio_mmc.h"
+@@ -23,6 +24,8 @@
+ #define SDHI_FLAG_NEED_CLKH_FALLBACK	BIT(0)
+ /* Fortinet FortiSOC3: 32-bit SD buffer, controller reset sequence, no HS */
+ #define SDHI_FLAG_FSOC3			BIT(1)
++/* Fortinet FortiSOC4: same, 32-bit register accesses, interrupt line guard */
++#define SDHI_FLAG_FSOC4			BIT(2)
+ 
+ struct renesas_sdhi_of_data {
+ 	unsigned long tmio_flags;
+@@ -89,6 +92,14 @@
+ 	bool needs_adjust_hs400;
+ 	bool card_is_sdio;
+ 	bool fsoc3;
++	bool fsoc4;
++	bool fsoc4_storm;
++	unsigned int fsoc4_irq_idle;
++	unsigned int fsoc4_irq_window;
++	unsigned long fsoc4_irq_start;
++	unsigned long fsoc4_irq_total;
++	struct hrtimer fsoc4_poll;
++	struct tmio_mmc_host *fsoc4_host;
+ 
+ 	/* Tuning values: 1 for success, 0 for failure */
+ 	DECLARE_BITMAP(taps, BITS_PER_LONG);
+--- a/drivers/mmc/host/renesas_sdhi_sys_dmac.c
++++ b/drivers/mmc/host/renesas_sdhi_sys_dmac.c
+@@ -89,7 +89,24 @@
+ 	.sdhi_flags	= SDHI_FLAG_FSOC3,
+ };
+ 
++/*
++ * Fortinet FortiSOC4 eMMC controller (FortiGate 40F): same registers as the
++ * FortiSOC3 one, every access is done in 32 bits.
++ */
++static const struct renesas_sdhi_of_data of_fsoc4_compatible = {
++	.tmio_flags	= TMIO_MMC_HAS_IDLE_WAIT | TMIO_MMC_CLK_ACTUAL |
++			  TMIO_MMC_HAVE_CBSY | TMIO_MMC_MIN_RCAR2 |
++			  TMIO_MMC_32BIT_DATA_PORT,
++	.capabilities	= MMC_CAP_WAIT_WHILE_BUSY,
++	.capabilities2	= MMC_CAP2_NO_WRITE_PROTECT,
++	/* no vmmc regulator described: 3.3 V card supply (tmio defers without) */
++	.tmio_ocr_mask	= MMC_VDD_32_33 | MMC_VDD_33_34,
++	.bus_shift	= 2,
++	.sdhi_flags	= SDHI_FLAG_FSOC3 | SDHI_FLAG_FSOC4,
++};
++
+ static const struct of_device_id renesas_sdhi_sys_dmac_of_match[] = {
++	{ .compatible = "fortinet,fsoc4-sdhi", .data = &of_fsoc4_compatible, },
+ 	{ .compatible = "fortinet,fsoc3-sdhi", .data = &of_fsoc3_compatible, },
+ 	{ .compatible = "renesas,sdhi-sh73a0", .data = &of_default_cfg, },
+ 	{ .compatible = "renesas,sdhi-r8a73a4", .data = &of_default_cfg, },
+--- a/drivers/mmc/host/tmio_mmc.h
++++ b/drivers/mmc/host/tmio_mmc.h
+@@ -140,6 +140,7 @@
+ 
+ struct tmio_mmc_host {
+ 	void __iomem *ctl;
++	bool regs_32bit;	/* 32-bit accesses only (FortiSOC4) */
+ 	struct mmc_command      *cmd;
+ 	struct mmc_request      *mrq;
+ 	struct mmc_data         *data;
+@@ -216,6 +217,9 @@
+ 
+ static inline u16 sd_ctrl_read16(struct tmio_mmc_host *host, int addr)
+ {
++	if (host->regs_32bit)
++		return ioread32(host->ctl + (addr << host->bus_shift));
++
+ 	return ioread16(host->ctl + (addr << host->bus_shift));
+ }
+ 
+@@ -228,6 +232,10 @@
+ static inline u32 sd_ctrl_read16_and_16_as_32(struct tmio_mmc_host *host,
+ 					      int addr)
+ {
++	if (host->regs_32bit)
++		return (ioread32(host->ctl + (addr << host->bus_shift)) & 0xffff) |
++		       ioread32(host->ctl + ((addr + 2) << host->bus_shift)) << 16;
++
+ 	return ioread16(host->ctl + (addr << host->bus_shift)) |
+ 	       ioread16(host->ctl + ((addr + 2) << host->bus_shift)) << 16;
+ }
+@@ -265,7 +273,10 @@
+ 	 */
+ 	if (host->write16_hook && host->write16_hook(host, addr))
+ 		return;
+-	iowrite16(val, host->ctl + (addr << host->bus_shift));
++	if (host->regs_32bit)
++		iowrite32(val, host->ctl + (addr << host->bus_shift));
++	else
++		iowrite16(val, host->ctl + (addr << host->bus_shift));
+ }
+ 
+ static inline void sd_ctrl_write16_rep(struct tmio_mmc_host *host, int addr,
+@@ -280,6 +291,12 @@
+ 	if (addr == CTL_IRQ_MASK || addr == CTL_STATUS)
+ 		val |= host->sdcard_irq_setbit_mask;
+ 
++	if (host->regs_32bit) {
++		iowrite32(val & 0xffff, host->ctl + (addr << host->bus_shift));
++		iowrite32(val >> 16, host->ctl + ((addr + 2) << host->bus_shift));
++		return;
++	}
++
+ 	iowrite16(val & 0xffff, host->ctl + (addr << host->bus_shift));
+ 	iowrite16(val >> 16, host->ctl + ((addr + 2) << host->bus_shift));
+ }

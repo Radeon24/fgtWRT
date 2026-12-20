@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Fortinet FortiWiFi 40F: the FortiGate 40F board (fortinet-fg40f.dts,
+ * whose two variants apply here too: none, the same as FG40F_PERSIST, for
+ * the installed image, FG40F_STRICT for images booted from RAM), plus an
+ * 802.11ac Wave 2 radio (QCA9984, PCI id 168c:0046, ath10k) on the PCIe
+ * root complex. No LTE modem on this variant: the modem lines of the GPIO
+ * block (13, 22, 23) and the 3G/4G LED line (17) stay reserved, never
+ * driven. The stock device tree of this model is the one of the FortiGate
+ * 40F: the radio is found on its bus, its only control line is a line of
+ * the GPIO block of the network processor (PERST#, line 8). The WiFi LED
+ * is driven by the radio card itself (ath10k), not by a line of this
+ * block.
+ *
+ * Not surveyed on this model yet: the start of partition 2 and the size of
+ * the eMMC (FG40F_P2_START, fortinet,disk-sectors), surveyed on a FortiGate
+ * 40F of the same board.
+ *
+ * Container of 32 MiB (65 528 sectors, FORTIGATE_CONTAINER_SECTORS of the
+ * device in fsoc4.mk): rootfs_data from sector L2 + 65536 of the eMMC.
+ */
+
+#define FG40F_CONTAINER_SECTORS 65528
+#include "fortinet-fg40f.dts"
+
+/ {
+	model = "Fortinet FortiWiFi 40F";
+	compatible = "fortinet,fwf40f", "fortinet,fg40f", "fortinet,fsoc4";
+};
+
+/*
+ * Lines of the 40F (0-4, 6), plus PERST# of the PCIe slot (8, low =
+ * asserted, as the boot loader leaves it, driven by pcie-fsoc4 at stage=1
+ * only). 5 and 7 and 9-31 stay reserved: no modem on this variant, 7 is a
+ * PHY reset line of the network driver, the others are not established.
+ */
+&gpio0 {
+	gpio-reserved-ranges = <5 1>, <7 1>, <9 23>;
+	fortinet,output-lines = <0x14f>;
+};
+
+&gic {
+	#address-cells = <0>;
+};
+
+&{/soc} {
+	/*
+	 * PCIe root complex: one root port (bus 0) and its slot (bus 1),
+	 * configuration space through the register block of the controller
+	 * ("csr", 0xf3000000, 8 KiB: link state, arming, both configuration
+	 * engines; pcie-fsoc4). The stock device tree names a second range
+	 * at 0xf0000000 (1 MiB): it is the start of the memory window, where
+	 * the boot firmware places the 32-bit BAR of the card (from
+	 * 0xf0000000, the next controllers' windows starting at 0xf1000000
+	 * and 0xf2000000); no register is read there. Windows: 32-bit
+	 * memory 0xf0000000-0xf0ffffff, 64-bit prefetchable memory
+	 * 0xfc0000000-0xfcfffffff, no I/O. Legacy INTx on SPI 16; SPI 17
+	 * (second interrupt of the block) is not used.
+	 */
+	pcie: pcie@f3000000 {
+		compatible = "fortinet,fsoc4-pcie";
+		device_type = "pci";
+		reg = <0x0 0xf3000000 0x0 0x2000>;
+		reg-names = "csr";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		bus-range = <0x0 0x1>;
+		ranges = <0x02000000 0x0 0xf0000000 0x0 0xf0000000 0x0 0x01000000>,
+			 <0x43000000 0xf 0xc0000000 0xf 0xc0000000 0x0 0x10000000>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 2 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 3 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 4 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>;
+		reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+		fortinet,sysmgr = <&sysmgr>;
+
+		/*
+		 * The root port (00:00.0) and the radio behind it (01:00.0):
+		 * nodes only to give the radio its address. The card holds no
+		 * address of its own, so the radio takes the mac-base cell with
+		 * offset 16 (its base BSSID: the base MAC address of the board
+		 * + 16). The ports use offsets 0 to 4. Interrupts are unchanged:
+		 * the root port node has no interrupt-map, the lookup goes on
+		 * to the one of the controller.
+		 */
+		pcie@0,0 {
+			device_type = "pci";
+			reg = <0x0000 0 0 0 0>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges;
+
+			wifi@0,0 {
+				compatible = "qcom,ath10k";
+				reg = <0x0000 0 0 0 0>;
+				nvmem-cells = <&macaddr_uboot_1fd880 16>;
+				nvmem-cell-names = "mac-address";
+			};
+		};
+	};
+};

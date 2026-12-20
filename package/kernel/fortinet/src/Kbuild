@@ -66,11 +66,22 @@ $(warning NP6Lite IPsec offload left out: no XFRM_OFFLOAD or INET_ESP_OFFLOAD)
 endif
 endif
 
+# Options of the NP6XLite driver (FortiSOC4): the flow table offload is
+# always built; the test harness (debug writer, sequences played by hand,
+# snap, session engine by hand) only with FORTINET_NP6XLITE_DEBUG=y
+# (package option FORTINET_NP6XLITE_DEBUG, default n).
+np6xlite-defs :=
+ifeq ($(FORTINET_NP6XLITE_DEBUG),y)
+np6xlite-defs += -DCONFIG_FORTINET_NP6XLITE_DEBUG=1
+endif
+
 # Per-object flags are keyed by the path of the object below this directory.
 CFLAGS_np4lite/np4lite-core.o := $(np4lite-defs)
 CFLAGS_np4lite/np4lite-ipsec.o := $(np4lite-defs)
 CFLAGS_np6lite/np6lite-core.o := $(np6lite-defs)
 CFLAGS_np6lite/np6lite-ipsec.o := $(np6lite-defs)
+CFLAGS_np6xlite/np6xlite-core.o := $(np6xlite-defs)
+CFLAGS_np6xlite/np6xlite-devlink.o := $(np6xlite-defs)
 
 # NP4Lite: the port driver; on the FortiSOC2, the IPsec engine glue too.
 obj-$(FORTINET_NP4LITE) += fortinet-np4lite.o
@@ -80,6 +91,21 @@ fortinet-np4lite-y := np4lite/np4lite-core.o $(np4lite-ipsec-obj)
 # glue too.
 obj-$(FORTINET_NP6LITE) += fortinet-np6lite.o
 fortinet-np6lite-y := np6lite/np6lite-core.o $(np6lite-ipsec-obj)
+
+# Code shared by the network processor drivers (npcommon/):
+# objects linked into each driver module, no module of their own and no
+# exported symbol.
+npcommon-objs := npcommon/npcommon-ft.o npcommon/npcommon-ethtool.o
+
+# NP6XLite: host interface and MDIO master of the FortiSOC4 (FortiGate 40F).
+obj-$(FORTINET_NP6XLITE) += fortinet-np6xlite.o
+# The devlink instance (HPE and fp-anomaly traps), only
+# in a kernel with NET_DEVLINK (selected by kmod-fortinet-np6xlite).
+np6xlite-dl-obj :=
+ifneq ($(CONFIG_NET_DEVLINK),)
+np6xlite-dl-obj := np6xlite/np6xlite-devlink.o
+endif
+fortinet-np6xlite-y := np6xlite/np6xlite-core.o $(npcommon-objs) $(np6xlite-dl-obj)
 
 # CP7: crypto engine (FortiSOC1 and FortiSOC2 only).
 obj-$(FORTINET_CP7) += fortinet-cp7.o

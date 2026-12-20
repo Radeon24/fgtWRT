@@ -3543,6 +3543,28 @@ static void hw_tagger_update(struct dsa_switch *ds, int num)
  * front-port LAG (lagf) enters or leaves its trunk group with it, and the
  * egress member of the group may move (see "Hardware LAG of front ports").
  */
+/*
+ * A write that takes port <port> out of a forwarding domain (bridge VLAN,
+ * switch VLANs of a VLAN-aware bridge) failed with <err>: the switch may
+ * still forward it there while Linux has it out. Fail closed: the base
+ * module halted as on a fault of its own (no further access, every link
+ * then reads down: every user port loses its carrier), the state of the
+ * driver left as it is.
+ */
+static void hw_reduce_failed(struct dsa_switch *ds, int port, const char *what, int err)
+{
+	struct bcm53314 *sw = ds->priv;
+
+	if (!err)
+		return;
+	mutex_lock(&sw->lock);
+	if (!sw->halted)
+		sw_fault(sw, "dsa: port %d %s failed (%d), may still forward", port, what, err);
+	mutex_unlock(&sw->lock);
+	dev_crit(ds->dev, "port %d: %s failed (%d): the switch may still forward it, switch halted, every link down\n",
+		 port, what, err);
+}
+
 static int hw_member(struct dsa_switch *ds, int port, int num, bool on)
 {
 	struct bcm53314 *sw = ds->priv;
@@ -3690,6 +3712,11 @@ static int hw_member(struct dsa_switch *ds, int port, int num, bool on)
 		hw_tagger_update(ds, num);
 	}
 	err = hw_execute(sw, ds->dev);
+	/* leaving failed: the port may still be in the bridge VLAN, the tagger follows the switch */
+	if (err && !on) {
+		hw_br_fwd[num] = cur;
+		hw_tagger_update(ds, num);
+	}
 	if (!err && t >= 0) {
 		lg_trunk[t] = ntrunk;
 		lg_des[t] = ndes;
@@ -4398,7 +4425,7 @@ static void vl_leave(struct dsa_switch *ds, int port)
 		    vl_slot[i].users == 1 && !(vl_slot[i].mem & ~BIT(port)))
 			fdb_vl_purge(ds, i);
 	if (vl_fwd & BIT(port))
-		vl_member(ds, port, false);
+		hw_reduce_failed(ds, port, "leaving the switch VLANs", vl_member(ds, port, false));
 	for (i = 0; i < VL_SLOTS; i++)
 		if (vl_slot[i].uvid && vl_test(vl_vids[port], vl_slot[i].uvid) &&
 		    !--vl_slot[i].users && !vl_slot[i].mem)
@@ -4602,7 +4629,8 @@ static void bcm5331x_dsa_port_bridge_leave(struct dsa_switch *ds, int port,
 		ll_leave(ds);
 	} else if (hw_port_br[port] == num) {
 		if (hw_br_fwd[num] & BIT(port))
-			hw_member(ds, port, num, false);
+			hw_reduce_failed(ds, port, "leaving the bridge VLAN",
+					 hw_member(ds, port, num, false));
 		hw_port_br[port] = 0;
 		hw_tagger_update(ds, num);
 		/* fdb=Y: learning as found, the port standalone again */
@@ -4640,7 +4668,7 @@ static void bcm5331x_dsa_port_bridge_leave(struct dsa_switch *ds, int port,
 static void bcm5331x_dsa_port_stp_state_set(struct dsa_switch *ds, int port,
 					    u8 state)
 {
-	int num = hw_port_br[port < NUM_PORTS && port >= 0 ? port : 0];
+	int num = hw_port_br[port < NUM_PORTS && port >= 0 ? port : 0], err;
 	bool fwd = state == BR_STATE_FORWARDING, learn = fwd || state == BR_STATE_LEARNING;
 
 	if (!hwbridge || port < 0 || port >= NUM_PORTS || !num)
@@ -4656,7 +4684,9 @@ static void bcm5331x_dsa_port_stp_state_set(struct dsa_switch *ds, int port,
 		/* brflags=Y: flag bits out before the port leaves the switch VLANs, back after */
 		if (!fwd)
 			fl_fwd_set(ds, port, false);
-		vl_member(ds, port, fwd);
+		err = vl_member(ds, port, fwd);
+		if (!fwd)
+			hw_reduce_failed(ds, port, "blocking (switch VLANs)", err);
 		if (fwd)
 			fl_fwd_set(ds, port, true);
 		if (learn)
@@ -4667,7 +4697,9 @@ static void bcm5331x_dsa_port_stp_state_set(struct dsa_switch *ds, int port,
 		fdb_learn_set(ds, port, false);
 	if (!fwd)
 		fl_fwd_set(ds, port, false);
-	hw_member(ds, port, num, fwd);
+	err = hw_member(ds, port, num, fwd);
+	if (!fwd)
+		hw_reduce_failed(ds, port, "blocking (bridge VLAN)", err);
 	if (fwd)
 		fl_fwd_set(ds, port, true);
 	if (learn)
@@ -9396,10 +9428,13 @@ static int bcm5331x_dsa_init(void)
 	}
 	err = bcm5331x_base_probe();
 	if (err)
-		return err;
+		goto scan_out;
+	/* never seen: the base module sets sw_dev whenever it returns 0 */
 	sw = sw_dev;
-	if (!sw)
-		return -ENODEV;
+	if (!sw) {
+		err = -ENODEV;
+		goto scan_out;
+	}
 
 	bcm5331x_conduit = dev_get_by_name(&init_net, conduit_name);
 	if (!bcm5331x_conduit) {
@@ -9540,6 +9575,7 @@ conduit_out:
 	bcm5331x_conduit = NULL;
 base_out:
 	bcm5331x_base_remove();
+scan_out:
 	kvfree(fdb_scan);
 	fdb_scan = NULL;
 	return err;

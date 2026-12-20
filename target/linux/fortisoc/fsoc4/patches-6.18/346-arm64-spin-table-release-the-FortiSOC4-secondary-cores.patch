@@ -1,0 +1,548 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] arm64: spin-table: release the FortiSOC4 secondary cores
+
+The secondary cores of the FortiSOC4 do not poll cpu-release-addr: they
+are held in reset. The kernel of the stock firmware writes the release
+address, then the physical entry point with bit 0 set to the system
+manager at 0x480 + 8 * core (low word) and 0x484 + 8 * core (high word),
+sets bits core and 8 + core of 0x100, waits 10 us and sends an event.
+
+Do the same, under ARCH_FSOC4 only, from cpu_boot instead of
+cpu_prepare, so that the cores maxcpus= leaves out stay in reset. The
+cores form two groups of four (MPIDR 0x0 to 0x3, then 0x100 to 0x103;
+the FortiGate 40F family uses the first group only): mailbox and
+release bits are indexed by the rank of the core, 4 * Aff1 + Aff0, as
+the stock kernel of the 80F does, and the logical number of a core must
+be its rank (the device tree lists the cores in that order). Ranks 1 to
+7 are released, at their own offsets; each write is logged with the
+value read before and after it. An event is sent at every 10 us step of
+the wait, for the first core of a cold group that reaches the wait of
+the boot ROM after the event of its release.
+
+The arriving core reports its exception level and MPIDR from the holding
+pen, with its MMU off. A core that does not arrive within one second,
+arrives at EL3 (it parks: this kernel cannot run there) or with another
+MPIDR than its node is given up and cpu_boot fails; the boot goes on
+with the cores that did come up.
+
+A debugfs file, fsoc4-smp/up, brings up a core left out by maxcpus=
+later on, so that both cases can be tried with one image.
+
+The boot ROM that runs the released core takes bits 2:0 of the mailbox
+word as flags (bit 0 released, bit 1 stay at EL3, bit 2 I-cache and
+marker) and jumps to the entry & ~7 at EL2, CPUECTLR.SMPEN already set.
+The holding pen is therefore aligned on 16 bytes, as the stock entry
+point is, and an entry with any of bits 2:0 set is refused. Each core
+reports its arrival in a slot of its own, indexed by its rank.
+
+After a warm reset (the reset register, as at reboot) the secondary
+cores stay out of reset and their mailbox words keep the entry of the
+previous kernel with bit 0 set: the boot ROM sends them there at the
+first event, and one sent to the pen ahead of its release had its
+arrival cleared by cpu_boot (two cores out of four after a reboot).
+A restart handler (priority 255, before syscon-reboot) now writes the
+mailbox words of the secondary cores to 0 before the reset (ranks 1 to
+3, 1 to 7 once a core of the second group is described: the mailboxes
+of a group the device tree does not describe are never written); at boot, before
+the first release, a mailbox found with bit 0 set for a core that has
+not arrived is written 0 too, and a core found already in the pen is
+taken as arrived, nothing written for it.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -342,7 +342,46 @@
+ 	 * This provides a "holding pen" for platforms to hold all secondary
+ 	 * cores are held until we're ready for them to initialise.
+ 	 */
++#ifdef CONFIG_ARCH_FSOC4
++	/*
++	 * The FortiSOC4 boot ROM takes bits 2:0 of the release mailbox word
++	 * as flags (bit 0 released, bit 1 stay at EL3, bit 2 I-cache and
++	 * marker) and jumps to entry & ~7: an entry with bit 2 set lands
++	 * 4 bytes short of the pen. Align it on 16 bytes, as the stock entry
++	 * point is.
++	 */
++	.balign	16
++#endif
+ SYM_FUNC_START(secondary_holding_pen)
++#ifdef CONFIG_ARCH_FSOC4
++	/*
++	 * Tell the CPU releasing us that we got here, and at which exception
++	 * level: bit 63 set, the level in bits 57:56, MPIDR below, in the
++	 * slot of this core, its rank 4 * Aff1[0] + Aff0[1:0] (MPIDR 0x0 to
++	 * 0x3 then 0x100 to 0x103: slots 0 to 7, as fsoc4_core_rank() of
++	 * smp_spin_table.c). Written with the MMU off, then the line is
++	 * invalidated (as for __early_cpu_boot_status). A core entering at
++	 * EL3 cannot run this kernel: it parks here and the releasing CPU
++	 * gives up on it.
++	 */
++	mrs	x0, CurrentEL
++	mrs	x1, mpidr_el1
++	and	x3, x1, #3			// Aff0[1:0]
++	ubfx	x4, x1, #8, #1			// Aff1[0]: second group
++	bfi	x3, x4, #2, #1			// slot 0 to 7
++	orr	x1, x1, x0, lsl #54
++	orr	x1, x1, #(1 << 63)
++	adr_l	x2, fsoc4_secondary_arrival
++	add	x2, x2, x3, lsl #3
++	str	x1, [x2]
++	dmb	sy
++	dc	ivac, x2
++	cmp	x0, #(3 << 2)
++	b.ne	9f
++8:	wfe
++	b	8b
++9:
++#endif
+ 	mov	x0, xzr
+ 	bl	init_kernel_el			// w0=cpu_boot_mode
+ 	mrs	x2, mpidr_el1
+--- a/arch/arm64/kernel/smp_spin_table.c
++++ b/arch/arm64/kernel/smp_spin_table.c
+@@ -18,6 +18,18 @@
+ #include <asm/io.h>
+ #include <asm/smp_plat.h>
+ 
++#ifdef CONFIG_ARCH_FSOC4
++#include <linux/cpu.h>
++#include <linux/debugfs.h>
++#include <linux/device.h>
++#include <linux/kstrtox.h>
++#include <linux/notifier.h>
++#include <linux/of_address.h>
++#include <linux/reboot.h>
++#include <asm/cpufeature.h>
++#include <asm/sysreg.h>
++#endif
++
+ extern void secondary_holding_pen(void);
+ volatile unsigned long __section(".mmuoff.data.read")
+ secondary_holding_pen_release = INVALID_HWID;
+@@ -39,6 +51,300 @@
+ 	dcache_clean_inval_poc((unsigned long)start, (unsigned long)start + size);
+ }
+ 
++#ifdef CONFIG_ARCH_FSOC4
++/*
++ * FortiSOC4: the secondary cores do not poll cpu-release-addr, they sit in
++ * reset. The kernel of the stock firmware releases each one through the
++ * system manager, after writing cpu-release-addr: the physical entry point
++ * with bit 0 set at 0x480 + 8 * core (low word) and 0x484 + 8 * core (high
++ * word), then bits core and 8 + core set in 0x100, 10 us, sev. Its entry
++ * code does not handle EL3: the core is expected at EL2, as the boot core.
++ *
++ * Out of reset, the core runs the boot ROM again: it sets CPUECTLR.SMPEN,
++ * waits for bit 0 of its mailbox word and takes bits 2:0 as flags (bit 0
++ * released, bit 1 stay at EL3, bit 2 I-cache and marker), drops to EL2
++ * when bit 1 is clear and jumps to entry & ~7, MMU and caches off. The
++ * entry must then have bits 2:0 clear (head.S aligns the pen on 16
++ * bytes); any other entry is refused here. The ROM does not read
++ * cpu-release-addr: it is still written, as by the stock kernel.
++ *
++ * The cores form two groups of four, MPIDR 0x0 to 0x3 then 0x100 to
++ * 0x103; the FortiGate 40F family uses the first group only. The stock
++ * kernel of the 80F releases all eight the same way, mailbox and release
++ * bits indexed by the rank of the core, 4 * Aff1 + Aff0, its logical
++ * number in the order of the device tree: core 4 (MPIDR 0x100) has its
++ * mailbox at 0x4a0 and bits 4 and 12 of 0x100. The device tree must list
++ * the cores in that order; a core whose logical number is not its rank is
++ * refused.
++ *
++ * Here the release is done in cpu_boot rather than cpu_prepare, so that
++ * maxcpus= keeps the cores it leaves out in reset. Only these registers
++ * are written, each logged with what it read before and after. The core
++ * reports its arrival in the holding pen (head.S); one that does not
++ * arrive within a second, arrives at EL3 or with another MPIDR than its
++ * device tree node is given up, the others are still brought up.
++ */
++#define FSOC4_SYSMGR_RELEASE		0x100
++#define FSOC4_SYSMGR_ENTRY(core)	(0x480 + 8 * (core))
++#define FSOC4_NR_CORES			8	/* two groups of four */
++#define FSOC4_GROUP_CORES		4
++#define FSOC4_ENTRY_FLAGS		7	/* taken as flags by the ROM */
++#define FSOC4_ARRIVAL_STEP_US		10
++#define FSOC4_ARRIVAL_US		1000000
++#define FSOC4_ARRIVED			BIT_ULL(63)
++#define FSOC4_ARRIVAL_EL(v)		(((v) >> 56) & 3)
++
++/* Written by the arriving core with its MMU off: a cache line of its own. */
++u64 __section(".mmuoff.data.write") __aligned(64)
++fsoc4_secondary_arrival[8];
++
++struct fsoc4_release {
++	u32 entry_off;		/* low word, the high word follows */
++	u32 entry_lo;
++	u32 entry_hi;
++	u32 release_set;	/* bits set in FSOC4_SYSMGR_RELEASE */
++};
++
++/*
++ * Rank of a core, 4 * Aff1[0] + Aff0[1:0], as the boot ROM indexes its
++ * mailbox and head.S its arrival slot: 0 to 3 for MPIDR 0x0 to 0x3, 4 to 7
++ * for 0x100 to 0x103; -1 for an MPIDR outside the two groups.
++ */
++static int fsoc4_core_rank(u64 hwid)
++{
++	if (hwid & ~0x103ULL)
++		return -1;
++	return (hwid & 3) | ((hwid >> 6) & 4);
++}
++
++/*
++ * Ranks 1 to 7 only, at the offsets the stock firmware writes; -EINVAL for
++ * another rank, -EFAULT for an entry with any of the ROM flag bits set.
++ * Only bit 0 of the low mailbox word is set as a flag: never bit 1 (stay
++ * at EL3) nor bit 2.
++ */
++static int fsoc4_release_plan(int rank, u64 entry, struct fsoc4_release *r)
++{
++	if (rank <= 0 || rank >= FSOC4_NR_CORES)
++		return -EINVAL;
++	if (entry & FSOC4_ENTRY_FLAGS)
++		return -EFAULT;
++	r->entry_off = FSOC4_SYSMGR_ENTRY(rank);
++	r->entry_lo = lower_32_bits(entry | 1);
++	r->entry_hi = upper_32_bits(entry | 1);
++	r->release_set = 0x101U << rank;
++	return 0;
++}
++
++/*
++ * Mailboxes this board uses: those of the first group (40F), of both
++ * groups once a core of the second one is possible (80F). The mailboxes
++ * of a group that is not described are never written.
++ */
++static unsigned int fsoc4_nr_ranks(void)
++{
++	unsigned int cpu;
++
++	for_each_possible_cpu(cpu)
++		if (fsoc4_core_rank(cpu_logical_map(cpu)) >= FSOC4_GROUP_CORES)
++			return FSOC4_NR_CORES;
++	return FSOC4_GROUP_CORES;
++}
++
++static void fsoc4_write(unsigned int cpu, void __iomem *base, u32 off,
++			u32 val)
++{
++	u32 before = readl_relaxed(base);
++	u32 after;
++
++	writel_relaxed(val, base);
++	after = readl_relaxed(base);
++	pr_info("CPU%u: sysmgr 0x%03x: 0x%08x -> 0x%08x, read back 0x%08x\n",
++		cpu, off, before, val, after);
++}
++
++static void __iomem *fsoc4_sysmgr_map(u32 off, size_t size)
++{
++	struct device_node *np;
++	struct resource res;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "fortinet,fsoc4-sysmgr");
++	if (!np)
++		return NULL;
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret || off + size > resource_size(&res))
++		return NULL;
++	return ioremap(res.start + off, size);
++}
++
++/* The slot of each core is indexed by its rank (head.S), 0 to 7. */
++static u64 fsoc4_read_arrival(unsigned int rank)
++{
++	unsigned long start = (unsigned long)&fsoc4_secondary_arrival[rank];
++
++	dcache_clean_inval_poc(start, start + sizeof(u64));
++	return READ_ONCE(fsoc4_secondary_arrival[rank]);
++}
++
++/*
++ * A warm reset (the reset register, as at reboot) keeps the system
++ * manager: the secondary cores stay out of reset and their mailbox words keep
++ * the entry of the previous kernel with bit 0 set. The boot ROM then runs
++ * on them and waits for an event: the first sev sends each one to that
++ * stale entry, which is not the holding pen of this kernel if the image
++ * changed, and one that went to the pen ahead of its release writes its
++ * arrival before cpu_boot clears the slot (only two cores came up after
++ * a warm reboot). Before the first release, the mailbox word of each
++ * core that has not arrived is therefore written 0, as the restart
++ * handler below does before the reset: the core waits in the ROM until
++ * its own release. Volatile registers, the same ones the release writes.
++ */
++static void fsoc4_clear_stale_mailboxes(void)
++{
++	static bool done;
++	unsigned int nr = fsoc4_nr_ranks(), rank;
++	void __iomem *mb;
++
++	if (done)
++		return;
++	done = true;
++	mb = fsoc4_sysmgr_map(FSOC4_SYSMGR_ENTRY(0), nr * 8);
++	if (!mb)
++		return;
++	for (rank = 1; rank < nr; rank++) {
++		void __iomem *w = mb + FSOC4_SYSMGR_ENTRY(rank) -
++				  FSOC4_SYSMGR_ENTRY(0);
++		u32 lo = readl_relaxed(w), hi = readl_relaxed(w + 4);
++
++		if (!(lo & 1) || (fsoc4_read_arrival(rank) & FSOC4_ARRIVED))
++			continue;
++		writel_relaxed(0, w);
++		writel_relaxed(0, w + 4);
++		pr_info("core %u: mailbox 0x%03x was 0x%08x%08x (warm reset), written 0, read back 0x%08x%08x\n",
++			rank, (u32)FSOC4_SYSMGR_ENTRY(rank), hi, lo,
++			readl_relaxed(w + 4), readl_relaxed(w));
++	}
++	iounmap(mb);
++}
++
++static int fsoc4_release(unsigned int cpu, u64 hwid, phys_addr_t entry)
++{
++	struct fsoc4_release r;
++	void __iomem *release, *mbox;
++	__le64 __iomem *release_addr;
++	unsigned int us;
++	u64 before, v = 0;
++	int rank = fsoc4_core_rank(hwid);
++	int ret;
++
++	ret = fsoc4_release_plan(rank, entry, &r);
++	if (ret == -EFAULT) {
++		pr_err("CPU%u: entry 0x%llx not released: bits 2:0 are flags for the boot ROM, 8-byte alignment needed\n",
++		       cpu, (u64)entry);
++		return -EINVAL;
++	}
++	if (ret || rank != cpu) {
++		pr_err("CPU%u: MPIDR 0x%llx (rank %d) not released: ranks 1 to 7 only, logical number = rank\n",
++		       cpu, hwid, rank);
++		return -EINVAL;
++	}
++
++	release = fsoc4_sysmgr_map(FSOC4_SYSMGR_RELEASE, sizeof(u32));
++	mbox = fsoc4_sysmgr_map(r.entry_off, 2 * sizeof(u32));
++	release_addr = ioremap_cache(cpu_release_addr[cpu],
++				     sizeof(*release_addr));
++	if (!release || !mbox || !release_addr) {
++		pr_err("CPU%u: system manager or release address not mapped\n",
++		       cpu);
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	pr_info("CPU%u: release of core %d (MPIDR 0x%llx), entry 0x%llx, EL3 %simplemented\n",
++		cpu, rank, hwid, (u64)entry,
++		cpuid_feature_extract_unsigned_field(read_cpuid(ID_AA64PFR0_EL1),
++				ID_AA64PFR0_EL1_EL3_SHIFT) ? "" : "not ");
++
++	/*
++	 * Already in the holding pen (sent there by an earlier event after a
++	 * warm reset): its arrival is kept and nothing is written, it only
++	 * waits for its pen release.
++	 */
++	v = fsoc4_read_arrival(rank);
++	if (v & FSOC4_ARRIVED) {
++		pr_info("CPU%u: core already in the holding pen, nothing written\n",
++			cpu);
++		us = 0;
++		goto arrived;
++	}
++	fsoc4_clear_stale_mailboxes();
++
++	WRITE_ONCE(fsoc4_secondary_arrival[rank], 0);
++	dcache_clean_inval_poc((unsigned long)&fsoc4_secondary_arrival[rank],
++			       (unsigned long)&fsoc4_secondary_arrival[rank] +
++			       sizeof(u64));
++
++	before = readq_relaxed(release_addr);
++	writeq_relaxed(entry, release_addr);
++	dcache_clean_inval_poc((__force unsigned long)release_addr,
++			       (__force unsigned long)release_addr +
++			       sizeof(*release_addr));
++	pr_info("CPU%u: release address 0x%llx: 0x%llx -> 0x%llx, read back 0x%llx\n",
++		cpu, (u64)cpu_release_addr[cpu], before, (u64)entry,
++		readq_relaxed(release_addr));
++
++	fsoc4_write(cpu, mbox, r.entry_off, r.entry_lo);
++	fsoc4_write(cpu, mbox + 4, r.entry_off + 4, r.entry_hi);
++	fsoc4_write(cpu, release, FSOC4_SYSMGR_RELEASE,
++		    readl_relaxed(release) | r.release_set);
++	udelay(10);
++	sev();
++
++	/*
++	 * An event at every step: the first core of a cold group may reach
++	 * the wfe of the boot ROM after the event of its release (the stock
++	 * kernel sends several, one per core released after it).
++	 */
++	for (us = 0; us < FSOC4_ARRIVAL_US; us += FSOC4_ARRIVAL_STEP_US) {
++		v = fsoc4_read_arrival(rank);
++		if (v & FSOC4_ARRIVED)
++			break;
++		udelay(FSOC4_ARRIVAL_STEP_US);
++		sev();
++	}
++	if (!(v & FSOC4_ARRIVED)) {
++		pr_err("CPU%u: core %d did not reach the kernel within %u ms, given up\n",
++		       cpu, rank, FSOC4_ARRIVAL_US / 1000);
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++arrived:
++	pr_info("CPU%u: core arrived at EL%llu after %u us, MPIDR 0x%llx\n",
++		cpu, FSOC4_ARRIVAL_EL(v), us, v & ~(FSOC4_ARRIVED | GENMASK_ULL(62, 56)));
++	if (FSOC4_ARRIVAL_EL(v) == 3) {
++		pr_err("CPU%u: entered at EL3, parked, not used\n", cpu);
++		ret = -EIO;
++		goto out;
++	}
++	if ((v & MPIDR_HWID_BITMASK) != hwid) {
++		pr_err("CPU%u: MPIDR 0x%llx, 0x%llx expected, parked, not used\n",
++		       cpu, v & MPIDR_HWID_BITMASK, hwid);
++		ret = -ENODEV;
++		goto out;
++	}
++	ret = 0;
++out:
++	if (release_addr)
++		iounmap(release_addr);
++	if (mbox)
++		iounmap(mbox);
++	if (release)
++		iounmap(release);
++	return ret;
++}
++#endif /* CONFIG_ARCH_FSOC4 */
+ 
+ static int smp_spin_table_cpu_init(unsigned int cpu)
+ {
+@@ -71,6 +377,11 @@
+ 	if (!cpu_release_addr[cpu])
+ 		return -ENODEV;
+ 
++#ifdef CONFIG_ARCH_FSOC4
++	/* Nothing is written before cpu_boot. */
++	return 0;
++#endif
++
+ 	/*
+ 	 * The cpu-release-addr may or may not be inside the linear mapping.
+ 	 * As ioremap_cache will either give us a new mapping or reuse the
+@@ -106,6 +417,13 @@
+ 
+ static int smp_spin_table_cpu_boot(unsigned int cpu)
+ {
++#ifdef CONFIG_ARCH_FSOC4
++	int ret = fsoc4_release(cpu, cpu_logical_map(cpu),
++				__pa_symbol(secondary_holding_pen));
++
++	if (ret)
++		return ret;
++#endif
+ 	/*
+ 	 * Update the pen release flag.
+ 	 */
+@@ -125,3 +443,97 @@
+ 	.cpu_prepare	= smp_spin_table_cpu_prepare,
+ 	.cpu_boot	= smp_spin_table_cpu_boot,
+ };
++
++#if defined(CONFIG_ARCH_FSOC4) && defined(CONFIG_DEBUG_FS)
++/*
++ * Cores left out by maxcpus= can be brought up later without a new image:
++ * echo <cpu> > /sys/kernel/debug/fsoc4-smp/up. Spin-table cores cannot be
++ * taken down again.
++ */
++static ssize_t fsoc4_smp_up_write(struct file *file, const char __user *buf,
++				  size_t count, loff_t *ppos)
++{
++	unsigned int cpu;
++	int ret;
++
++	ret = kstrtouint_from_user(buf, count, 0, &cpu);
++	if (ret)
++		return ret;
++	if (cpu >= nr_cpu_ids || !cpu_present(cpu) || !get_cpu_device(cpu))
++		return -ENODEV;
++	if (cpu_online(cpu))
++		return -EALREADY;
++
++	lock_device_hotplug();
++	ret = cpu_device_up(get_cpu_device(cpu));
++	unlock_device_hotplug();
++	pr_info("CPU%u: brought up on request: %d\n", cpu, ret);
++
++	return ret ? ret : count;
++}
++
++static const struct file_operations fsoc4_smp_up_fops = {
++	.write	= fsoc4_smp_up_write,
++	.llseek	= noop_llseek,
++};
++
++static int __init fsoc4_smp_debugfs(void)
++{
++	if (!of_machine_is_compatible("fortinet,fsoc4"))
++		return 0;
++	debugfs_create_file("up", 0200, debugfs_create_dir("fsoc4-smp", NULL),
++			    NULL, &fsoc4_smp_up_fops);
++	return 0;
++}
++late_initcall(fsoc4_smp_debugfs);
++#endif
++
++#ifdef CONFIG_ARCH_FSOC4
++/*
++ * Before the reset of a reboot: the mailbox words of the secondary cores
++ * (ranks 1 to 3, 1 to 7 with the second group) written 0, so that after the warm reset the boot ROM keeps the cores waiting
++ * until this or the next kernel releases them, as after power-on. Called
++ * before syscon-reboot (priority 192), which writes the reset register.
++ * Volatile registers of the system manager, mapped at init.
++ */
++static void __iomem *fsoc4_rst_mb;
++static unsigned int fsoc4_rst_nr;
++
++static int fsoc4_restart_clear(struct notifier_block *nb, unsigned long mode,
++			       void *cmd)
++{
++	unsigned int rank;
++
++	for (rank = 1; rank < fsoc4_rst_nr; rank++) {
++		writel_relaxed(0, fsoc4_rst_mb + 8 * rank);
++		writel_relaxed(0, fsoc4_rst_mb + 8 * rank + 4);
++	}
++	dsb(sy);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block fsoc4_restart_nb = {
++	.notifier_call = fsoc4_restart_clear,
++	.priority = 255,
++};
++
++static int __init fsoc4_restart_init(void)
++{
++	int ret;
++
++	if (!of_machine_is_compatible("fortinet,fsoc4"))
++		return 0;
++	fsoc4_rst_nr = fsoc4_nr_ranks();
++	fsoc4_rst_mb = fsoc4_sysmgr_map(FSOC4_SYSMGR_ENTRY(0),
++					fsoc4_rst_nr * 8);
++	if (!fsoc4_rst_mb) {
++		pr_err("fsoc4: mailboxes not mapped, not cleared at reboot\n");
++		return -ENOMEM;
++	}
++	ret = register_restart_handler(&fsoc4_restart_nb);
++	if (ret)
++		pr_err("fsoc4: restart handler not registered: %d\n", ret);
++	return ret;
++}
++late_initcall(fsoc4_restart_init);
++#endif

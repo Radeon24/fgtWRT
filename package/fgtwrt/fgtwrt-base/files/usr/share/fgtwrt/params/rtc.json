@@ -1,0 +1,18 @@
+{
+	"section": "rtc",
+	"title": "Real time clock",
+	"module": "rtc_fsoc3",
+	"kmod": null,
+	"params": [
+		{
+			"name": "allow_write",
+			"type": "bool",
+			"default": 0,
+			"apply": "live",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Allow setting the battery-backed clock (then written at each reboot and power off)"
+		}
+	]
+}

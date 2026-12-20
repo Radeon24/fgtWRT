@@ -14,3 +14,7 @@ define Target/Description
 	no GRUB, no ACPI tables, no DMI. The kernel never writes the CMOS
 	clock, which the boot loader and the stock firmware share.
 endef
+
+# /init of the initramfs: INITRAMFS only without a rootfs_data. Read
+# afterwards through kernel-defaults.mk.
+INITRAMFS_INIT_FILE = $(PLATFORM_SUBDIR)/other-files/init

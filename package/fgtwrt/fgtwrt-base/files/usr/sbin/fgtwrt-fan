@@ -191,6 +191,37 @@ strip0() {
 	echo "${x:-0}"
 }
 
+# Every number of the command line is read in decimal: leading zeros are
+# dropped before any shell arithmetic ("08" is not octal, "010" is ten).
+# A curve or table point "T:P" has at most three digits on each side.
+for v in MIN CRIT HYST INTERVAL AUTO TARGET TOL GUARD RPMMIN QTRUE; do
+	eval "x=\$$v"
+	is_uint "$x" && eval "$v=\$(strip0 \"\$x\")"
+done
+case "$QREAD" in
+-*) is_uint "${QREAD#-}" && QREAD="-$(strip0 "${QREAD#-}")" ;;
+*) is_uint "$QREAD" && QREAD="$(strip0 "$QREAD")" ;;
+esac
+# norm_points <list>: each "T:P" with both sides decimal, 1-3 digits, as
+# T:P without leading zeros; anything else is kept as is for the checks
+# below to refuse it
+norm_points() {
+	local pt t p out=
+	for pt in $1; do
+		t="${pt%%:*}"; p="${pt#*:}"
+		if [ "$t:$p" = "$pt" ] && is_uint "$t" && is_uint "$p" &&
+		   [ "${#t}" -le 3 ] && [ "${#p}" -le 3 ]; then
+			pt="$(strip0 "$t"):$(strip0 "$p")"
+		else
+			pt="x$pt"
+		fi
+		out="${out:+$out }$pt"
+	done
+	echo "$out"
+}
+[ -z "$POINTS" ] || POINTS="$(norm_points "$POINTS")"
+[ -z "$CURVE" ] || CURVE="$(norm_points "$CURVE")"
+
 # Decimal "[+-]I[.F]" (at most three decimals) times 1000.
 fixed_milli() {
 	local v="$1" sg= i f

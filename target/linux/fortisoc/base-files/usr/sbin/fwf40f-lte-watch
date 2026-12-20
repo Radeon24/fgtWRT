@@ -1,0 +1,212 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# FortiWiFi 40F-3G4G: watch of the LTE data session. netifd keeps
+# wwan up when the modem drops its data session (network side, a
+# stop-network, a W_DISABLE# cycle): proto qmi does not watch the session
+# and asks no autoconnect for the ipv4v6 type. Every interval, while wwan
+# is up for netifd, the session(s) netifd opened are read through the
+# client ids it recorded (uqmi --get-data-status, a read); after <misses>
+# reads in a row that are not "connected", "ifup wwan" (logged, counted),
+# then a backoff before the next one (doubled up to 600 s while the
+# session does not come back). while settling (wwan just
+# up, after our ifup or one of netifd itself) or holding a backoff, the
+# session is still read, never counted as a miss: seen connected, the
+# backoff ends (back to 0, "back" logged once after a restart); wwan down
+# for netifd (an ifdown) reads "idle" first, the hold still running out.
+# Nothing is written to the modem: no
+# autoconnect, no profile, only reads and ifup.
+#
+# uci network.wwan:
+#   watchdog          1 (default) or 0 (off)
+#   watchdog_interval seconds between two reads (default 30, 10 at least)
+#   watchdog_misses   reads in a row before ifup (default 2)
+#   watchdog_ping     host pinged through the wwan device when the
+#                     session reads connected or when netifd recorded no
+#                     client id (default empty: no ping, no cellular
+#                     traffic)
+#   fwf40f-lte-watch          the loop (procd: /etc/init.d/fwf40f-lte-watch)
+#   fwf40f-lte-watch status   last state and counters
+#   fwf40f-lte-watch once     one read, with its verdict (no ifup)
+
+IFACE=${FWF40F_LTE_IFACE:-wwan}
+STATE=${FWF40F_LTE_STATE:-/var/run/fwf40f-lte-watch}
+MAXBACK=600
+
+miss=0
+restarts=0
+backoff=0
+hold=0
+down=0
+last=-
+
+log() {
+	logger -t fwf40f-lte-watch "$*"
+}
+
+opt() {
+	local v
+	v=$(uci -q get "network.$IFACE.$1")
+	echo "${v:-$2}"
+}
+
+uint() {
+	case "$1" in
+	''|*[!0-9]*) echo "$2" ;;
+	*) echo "$1" ;;
+	esac
+}
+
+save() {
+	echo "state $last misses $miss restarts $restarts backoff $backoff hold $hold" > "$STATE.tmp" &&
+		mv "$STATE.tmp" "$STATE"
+}
+
+# netifd status of the interface: up, uptime, l3 device, client ids
+ifstat() {
+	local st
+	st=$(ubus call "network.interface.$IFACE" status 2>/dev/null) || return 1
+	up=$(jsonfilter -s "$st" -e '@.up')
+	uptime=$(uint "$(jsonfilter -s "$st" -e '@.uptime')" 0)
+	l3=$(jsonfilter -s "$st" -e '@.l3_device')
+	cid4=$(jsonfilter -s "$st" -e '@.data.cid_4')
+	cid6=$(jsonfilter -s "$st" -e '@.data.cid_6')
+	[ "$up" = true ]
+}
+
+# wanted: configured, not disabled, auto not 0, and up for netifd
+wanted() {
+	[ -n "$(uci -q get "network.$IFACE")" ] || return 1
+	[ "$(opt watchdog 1)" != 0 ] || return 1
+	[ "$(opt disabled 0)" != 1 ] || return 1
+	[ "$(opt auto 1)" != 0 ] || return 1
+	ifstat
+}
+
+# one session: connected, disconnected or unknown (no answer)
+session() {
+	local r
+	# shellcheck disable=SC2086
+	r=$(uqmi -s -d "$dev" -t 1000 --set-client-id wds,"$1" $2 --get-data-status 2>/dev/null)
+	case "$r" in
+	'"connected"') echo connected ;;
+	'"disconnected"') echo disconnected ;;
+	*) echo unknown ;;
+	esac
+}
+
+pingok() {
+	local host
+	host=$(opt watchdog_ping "")
+	[ -n "$host" ] || return 0
+	# a host name or an address, never an option of ping
+	case "$host" in
+	-*|*[!A-Za-z0-9.:_-]*)
+		log "watchdog_ping '$host' is not a host name or an address: not checked"
+		return 0
+		;;
+	esac
+	ping -q -c 1 -W 3 ${l3:+-I "$l3"} -- "$host" > /dev/null 2>&1
+}
+
+# verdict of one read: ok, miss or skip (nothing to read)
+check() {
+	local s4='' s6=''
+	dev=$(opt device "")
+	[ -n "$dev" ] && [ -e "$dev" ] || { echo skip; return; }
+	[ -z "$cid4" ] || s4=$(session "$cid4")
+	[ -z "$cid6" ] || s6=$(session "$cid6" "--set-ip-family ipv6")
+	if [ -z "$cid4$cid6" ]; then
+		[ -n "$(opt watchdog_ping "")" ] || { echo skip; return; }
+		pingok && echo ok || echo miss
+		return
+	fi
+	case " $s4 $s6 " in
+	*" disconnected "*|*" unknown "*) echo miss; return ;;
+	esac
+	pingok && echo ok || echo miss
+}
+
+# the session seen connected: misses and backoff back to 0
+back() {
+	[ "$down" = 0 ] || log "session of $IFACE back (restarts $restarts)"
+	down=0
+	miss=0
+	backoff=0
+	hold=0
+}
+
+# one step of the loop; sets iv, the seconds to sleep
+step() {
+	local misses v held=0
+	iv=$(uint "$(opt watchdog_interval 30)" 30)
+	[ "$iv" -ge 10 ] || iv=10
+	misses=$(uint "$(opt watchdog_misses 2)" 2)
+	[ "$misses" -ge 1 ] || misses=1
+	# a backoff runs out whatever the state (one step at least)
+	if [ "$hold" -gt 0 ]; then
+		held=1
+		hold=$((hold - iv))
+		[ "$hold" -gt 0 ] || hold=0
+	fi
+	if ! wanted; then
+		miss=0
+		last=idle
+		save
+		return
+	fi
+	# just up (our ifup or netifd's own) or holding: a read that can only end the backoff
+	if [ "$held" = 1 ] || [ "$uptime" -lt "$iv" ]; then
+		if [ "$(check)" = ok ]; then
+			back
+			last=ok
+		elif [ "$held" = 1 ]; then
+			last=backoff
+		else
+			last=settle
+		fi
+		save
+		return
+	fi
+	v=$(check)
+	case "$v" in
+	ok)
+		back
+		;;
+	miss)
+		miss=$((miss + 1))
+		[ "$miss" -lt "$misses" ] || {
+			restarts=$((restarts + 1))
+			log "session of $IFACE down for $miss reads: ifup $IFACE (restart $restarts)"
+			ifup "$IFACE"
+			down=1
+			miss=0
+			if [ "$backoff" = 0 ]; then backoff=$iv; else backoff=$((backoff * 2)); fi
+			[ "$backoff" -le "$MAXBACK" ] || backoff=$MAXBACK
+			hold=$backoff
+		}
+		;;
+	esac
+	last=$v
+	save
+}
+
+case "$1" in
+status)
+	cat "$STATE" 2>/dev/null || echo "not running"
+	;;
+once)
+	if wanted; then check; else echo idle; fi
+	;;
+"")
+	log "watching $IFACE"
+	while :; do
+		step
+		sleep "$iv"
+	done
+	;;
+*)
+	echo "usage: fwf40f-lte-watch [status|once]" >&2
+	exit 2
+	;;
+esac

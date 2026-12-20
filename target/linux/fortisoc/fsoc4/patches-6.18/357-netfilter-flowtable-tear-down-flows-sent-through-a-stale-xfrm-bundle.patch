@@ -1,0 +1,98 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: tear down flows sent through a stale xfrm bundle
+
+A flow set up while an xfrm policy covered one of its directions sends
+that direction through the bundle (FLOW_OFFLOAD_XMIT_XFRM). Once the
+policy or its states are deleted, the bundle is stale, but the flow is
+only torn down by the stale dst check of the fast path, which runs after
+the MTU check: a full sized packet, larger than the MTU of the bundle,
+goes to the classic path, which cannot set the flow up again while this
+entry holds IPS_OFFLOAD; the packets of the other direction keep
+refreshing the entry, so it does not expire either. The same holds when
+that direction is offloaded to hardware: the fast path sees none of its
+packets.
+
+Tear such a flow down from the garbage collector, and from the fast path
+when a packet exceeds the MTU of a stale bundle. Directions sent to a
+neighbour are not checked by the collector: the fast path does that, as
+upstream.
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -563,6 +563,28 @@
+ 	nf_ct_put(ct);
+ }
+ 
++/* A direction sent through an xfrm bundle that a policy or state change
++ * made stale: once the policy is gone, the flow must be set up again from
++ * the classic path. Its packets may never reach the stale dst check of the
++ * fast path: offloaded to hardware, or too large for the MTU of the bundle,
++ * while the packets of the other direction keep refreshing the flow.
++ * Directions sent to a neighbour are left to the fast path.
++ */
++static bool nf_flow_xfrm_stale(struct flow_offload *flow)
++{
++	int dir;
++
++	for (dir = 0; dir < FLOW_OFFLOAD_DIR_MAX; dir++) {
++		struct flow_offload_tuple *tuple = &flow->tuplehash[dir].tuple;
++
++		if (tuple->xmit_type == FLOW_OFFLOAD_XMIT_XFRM &&
++		    !dst_check(tuple->dst_cache, tuple->dst_cookie))
++			return true;
++	}
++
++	return false;
++}
++
+ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 				    struct flow_offload *flow, void *data)
+ {
+@@ -575,6 +597,7 @@
+ 
+ 	if (nf_flow_has_expired(flow) ||
+ 	    nf_ct_is_dying(flow->ct) ||
++	    nf_flow_xfrm_stale(flow) ||
+ 	    nf_flow_custom_gc(flow_table, flow)) {
+ 		flow_offload_teardown(flow);
+ 		teardown = true;
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -442,8 +442,16 @@
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+ 
+ 	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
+-	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
++	if (unlikely(nf_flow_exceeds_mtu(skb, mtu))) {
++		/* The MTU of a stale xfrm bundle sends every full sized
++		 * packet to the classic path, which cannot set the flow up
++		 * again while this entry holds the conntrack.
++		 */
++		if (flow->tuplehash[dir].tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM &&
++		    !nf_flow_dst_check(&flow->tuplehash[dir].tuple))
++			flow_offload_teardown(flow);
+ 		return 0;
++	}
+ 
+ 	iph = (struct iphdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = (iph->ihl * 4) + ctx->offset;
+@@ -794,8 +802,16 @@
+ 	flow = container_of(tuplehash, struct flow_offload, tuplehash[dir]);
+ 
+ 	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
+-	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
++	if (unlikely(nf_flow_exceeds_mtu(skb, mtu))) {
++		/* The MTU of a stale xfrm bundle sends every full sized
++		 * packet to the classic path, which cannot set the flow up
++		 * again while this entry holds the conntrack.
++		 */
++		if (flow->tuplehash[dir].tuple.xmit_type == FLOW_OFFLOAD_XMIT_XFRM &&
++		    !nf_flow_dst_check(&flow->tuplehash[dir].tuple))
++			flow_offload_teardown(flow);
+ 		return 0;
++	}
+ 
+ 	ip6h = (struct ipv6hdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = sizeof(*ip6h) + ctx->offset;
