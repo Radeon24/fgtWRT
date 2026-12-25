@@ -116,7 +116,8 @@ Routing/NAT Offloading → Hardware flow offloading* (`flow_offloading_hw` in `/
 In the published SoC4 images (40F family and 80F), both software and hardware flow offloading are
 **enabled by default** (`flow_offloading=1`, `flow_offloading_hw=1` in the firewall defaults), so the
 setting shows as *Hardware flow offloading* in the Firewall page of LuCI; change it there like on any
-OpenWrt.
+OpenWrt. **If the appliance terminates IPsec tunnels, turn both off for now**: see the
+[security warning on IPsec](#ipsec-security-warning).
 
 ### Network processors
 
@@ -159,17 +160,20 @@ line rate on our units (941 Mbit/s, CPU about 5 %); per-flow byte and packet cou
 Inline IPsec (ESP) offload is implemented in **both directions** and measured on this release, with
 hardware flow offloading on: **902/903 Mbit/s** with AES-128-CBC + HMAC-SHA1-96, **900/900 Mbit/s** with
 AES-256-CBC + HMAC-SHA256-128, **905/905 Mbit/s** with AES-GCM, **307/302 Mbit/s** with 3DES (three keys), limited by the test host.
-Eleven algorithm combinations are offloaded by default: AES-128/192/256-CBC + HMAC-SHA1-96,
-AES-128-CBC + HMAC-SHA256-128, AES-256-CBC + HMAC-SHA256-128, AES-128-CBC + HMAC-MD5-96, AES-GCM-128,
-AES-GCM-256, DES-CBC + HMAC-SHA1-96, 3DES-CBC (three keys) + HMAC-SHA1-96, and AES-128-CBC with null
-integrity (**default `ipsec_algos=0x3f`**, a parameter of the `fortinet-np6xlite` module; `0` disables
-inline IPsec offload entirely). AES-CTR (rfc3686) and HMAC-SHA-256-96 are **refused** by the NP: the SA stays in
-software crypto. Warning: with packet offload, a refused SA is **not installed at all** and the kernel
-**does not fall back to software** — the traffic is lost. Use only the offloaded algorithms listed above
-with `hw_offload = packet`, or `hw_offload = no` for a refused algorithm (AES-CTR, HMAC-SHA-256-96);
-never use `hw_offload = auto`: the SA falls back to software but the outbound policy stays in packet mode,
-so all outbound traffic is lost. Flows that an IPsec policy covers are never offloaded in clear by the hardware flow
-table: they always go through the transform. The CP9XLite crypto engine
+Offloaded by default: AES-128/192/256-CBC + HMAC-SHA1-96, AES-128-CBC + HMAC-SHA256-128,
+AES-256-CBC + HMAC-SHA256-128, AES-GCM-128 and AES-GCM-256 (**default `ipsec_algos=0x13`**, a parameter of
+the `fortinet-np6xlite` module; `0` offloads AES-128-CBC + HMAC-SHA1-96 only). HMAC-MD5-96, DES-CBC, 3DES-CBC
+(three keys) and AES-CBC with null integrity are weak and offloaded **only on request**
+(`ipsec_algos=0x3f`, the setting the 3DES figure needs); by default the NP refuses them. AES-CTR (rfc3686)
+and HMAC-SHA-256-96 are always refused.
+
+⚠️ **With `hw_offload = packet`, traffic can leave unencrypted when the NP refuses the SA**: strongSwan then
+installs neither the SA nor its policy, the appliance logs nothing at the default level, and the traffic
+for the remote network is sent **in clear text**. With `hw_offload = auto`, the outbound traffic of a refused SA is lost.
+Unless you need the offload, leave `hw_offload` unset: ESP is then done in software. In addition, a
+connection that is already open when a tunnel comes up can stay outside the tunnel, whatever the value of
+`hw_offload`: read the [security warning on IPsec](#ipsec-security-warning) before you use IPsec.
+The CP9XLite crypto engine
 has no driver yet: software crypto only.
 Hardware flow offloading is **on by default** in the published images (`flow_offloading_hw=1` in the
 firewall defaults, see above); until it is enabled, every flow goes through the CPU.
@@ -1224,7 +1228,8 @@ installed, no manual tuning (hardware flow offloading on by default), TCP goodpu
 
 **Offloaded IPsec (both directions), measured on this release:** 902/903 Mbit/s (AES-128-CBC +
 HMAC-SHA1-96), 900/900 Mbit/s (AES-256-CBC + HMAC-SHA256-128), 905/905 Mbit/s (AES-GCM), 307/302 Mbit/s
-(3DES). See the NP6XLite section for the full list of offloaded and refused algorithms.
+(3DES, only with `ipsec_algos=0x3f`). See the NP6XLite section for the full list of offloaded and refused
+algorithms, and the [security warning on IPsec](#ipsec-security-warning).
 
 ### OpenWrt features
 
@@ -1247,7 +1252,7 @@ HMAC-SHA1-96), 900/900 Mbit/s (AES-256-CBC + HMAC-SHA256-128), 905/905 Mbit/s (A
 | Port LEDs (link/activity, speed), STATUS/HA LEDs | ✅ Validated; 3G/4G and WiFi LEDs 🧪 partial |
 | USB-A port | 🧪 Partial: xHCI glue with warm reboot workarounds, read tests only |
 | Temperature sensor, random number generator | 🧪 Drivers installed, loaded by hand |
-| Offloaded IPsec (ESP, both directions) | ✅ Validated: 902/903 Mbit/s (AES-128-CBC + HMAC-SHA1-96), 900/900 (AES-256-CBC + HMAC-SHA256-128), 905/905 (AES-GCM), 307/302 (3DES) |
+| Offloaded IPsec (ESP, both directions) | ✅ Validated: 902/903 Mbit/s (AES-128-CBC + HMAC-SHA1-96), 900/900 (AES-256-CBC + HMAC-SHA256-128), 905/905 (AES-GCM), 307/302 (3DES, only with `ipsec_algos=0x3f`); ⚠️ see the [security warning on IPsec](#ipsec-security-warning) |
 | Crypto engine (CP9XLite) | ❌ no driver yet |
 
 ### Installation notes
@@ -1559,6 +1564,37 @@ is a loading check only: see [Known limitations](#known-limitations).
 
 ## Known limitations
 
+### IPsec security warning
+
+⚠️ **Published SoC4 images (FortiGate/FortiWiFi 40F family, FortiGate 80F): with flow offloading on, which is
+the default, traffic that an IPsec tunnel should protect can leave in clear text.**
+
+- **What happens.** A connection that is already open and offloaded when the tunnel comes up, or when its
+  policy is added, can go on in clear text instead of entering the tunnel. It does not depend on
+  `hw_offload`. Earlier versions of this page said that flows covered by an IPsec policy always go through
+  the transform: that was wrong.
+- **What was measured**, on development builds that share this code with the published images: IPv6
+  connections offloaded to the NP; IPv4 and IPv6 connections offloaded in software only, on a direct path.
+  From the code, that second case also applies to a WAN on a VLAN or in a bridge; this was not measured.
+- **Workaround: turn flow offloading off on an appliance that terminates IPsec tunnels**, software and
+  hardware, at the cost of routing throughput. Clearing the connection tracking table is not enough for IPv6.
+
+  ```sh
+  uci set firewall.@defaults[0].flow_offloading='0'
+  uci set firewall.@defaults[0].flow_offloading_hw='0'
+  uci commit firewall
+  service firewall restart
+  ```
+
+- **Refused SA.** With `hw_offload = packet`, traffic also leaves in clear text when the NP refuses the
+  algorithm (measured, appliance as initiator and as responder). Leave `hw_offload` unset, or use only the
+  algorithms offloaded by default.
+- **Other devices.** The images for the 60D, 60E, 90D and 100D use flow table code with the same weakness,
+  from reading the code; it was not measured on them. Use the same workaround if you turned flow offloading on.
+- A fix is being tested and is planned for the next release.
+
+### Limitations by device
+
 **FortiGate/FortiWiFi 40F family and FortiGate 80F, network processor.** This release covers the
 **FortiGate 40F, the FortiGate 80F and the FortiWiFi 40F-3G4G** — all the same SoC; the release was
 qualified on the FortiGate 40F.
@@ -1580,14 +1616,10 @@ qualified on the FortiGate 40F.
 - Bonds: validated on `lan2` + `lan3` + `a` only; a bond with `wan` or `lan1` is accepted but was not
   tested. One bond is offloaded at a time; a bond mixing NP ports and other interfaces is not offloaded.
 - **Offloaded IPsec (ESP) is measured on this release**, both directions: 902/903 Mbit/s (AES-128-CBC +
-  HMAC-SHA1-96), 900/900 (AES-256-CBC + HMAC-SHA256-128), 905/905 (AES-GCM), 307/302 (3DES). Eleven
-  algorithm combinations are offloaded by default; AES-CTR (rfc3686) and HMAC-SHA-256-96 are refused and
-  stay in software — and with packet offload a refused SA is not installed and the kernel does not fall
-  back to software (traffic lost). Use only the offloaded algorithm combinations with `hw_offload = packet`,
-  or `hw_offload = no` for a refused algorithm (AES-CTR, HMAC-SHA-256-96); never use `hw_offload = auto`
-  (the SA falls back to software but the outbound policy stays in packet mode, so outbound traffic is lost). Flows that an IPsec
-  policy covers are never offloaded in clear by the hardware flow table: they always go through the
-  transform. The CP9XLite crypto engine has **no driver**: software crypto only (WireGuard and IPsec run on the CPU
+  HMAC-SHA1-96), 900/900 (AES-256-CBC + HMAC-SHA256-128), 905/905 (AES-GCM), 307/302 (3DES, only with
+  `ipsec_algos=0x3f`). By default the NP refuses the other algorithms, and with `hw_offload = packet` the traffic of a
+  refused SA leaves **in clear text**; with `hw_offload = auto` it is lost. See the
+  [security warning on IPsec](#ipsec-security-warning). The CP9XLite crypto engine has **no driver**: software crypto only (WireGuard and IPsec run on the CPU
   as everywhere else).
 - **Mixed routed / switched-bridge flows.** Routed flows between `wan` and a port of the NP-switched
   bridge (`br-lan`, two ports or more — the default OpenWrt configuration) are offloaded by default
