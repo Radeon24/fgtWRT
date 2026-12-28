@@ -1,0 +1,794 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Fortinet FortiGate 100F: FortiSOC4, eight cores, eMMC; 4 GiB of RAM
+ * on the first hardware generation, 8 GiB on the second. One device tree
+ * for both, as the stock firmware: the memory node below gives the first
+ * bank only and the boot loader adds the RAM above 4 GiB itself (see the
+ * node). Console on ttyS0 at 9600 (the stock device tree says 115200 in
+ * stdout-path, the command line of the stock kernel and the boot loader
+ * say 9600), as on the 40F and the 80F.
+ *
+ * Booted from RAM ([R] of the boot loader) or installed in the slot of
+ * image 1 (variants below): the system runs from the rootfs of the
+ * container, the eMMC is read-only apart from the windows of the
+ * installer and of the persistent storage (none with -DFG100F_STRICT),
+ * the boot flash is read only (one read-only partition, see
+ * boot_spi below), the USB host port is on (usb_glue below), the
+ * second UART is enabled with nothing attached and the random number
+ * generator of the network processor is registered (trng below); the
+ * two I2C buses are on, read only but for the fan control registers of
+ * the hardware monitor (on the first one only, written on request only,
+ * see i2c0 below), and both GPIO banks are registered: three input lines
+ * are used (reset button, two power supplies) and seven outputs, the six
+ * lines of the front panel LEDs (see leds below) and PERST# of the PCIe
+ * slot (driven by the PCIe root complex driver only). The PCIe
+ * root complex is brought up and its bus scanned: the switch of the front
+ * ports (Broadcom BCM53346, PCI id 14e4:8346) is found there; its driver,
+ * loaded at boot with readonly=0, sets it up and creates the DSA ports
+ * port1 to port12, wan1, wan2, ha1, ha2, x1 and x2 (port13 to port20 are
+ * not driven yet). The network processor is described (np below): its
+ * driver resets the PHYs and creates the dmz and mgmt interfaces. No
+ * register backed by a battery is ever written.
+ */
+
+/dts-v1/;
+
+#include "fsoc4.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/*
+ * Two variants, chosen by the preprocessor flags of the image build
+ * (make DTS_CPPFLAGS=..., see image/fsoc4.mk), as on the 40F and the 80F:
+ *   (none)           the default, FG100F_PERSIST: the write windows of the
+ *                    installer (sector 0 and partition 2, once armed),
+ *                    the persistent window and the rootfs_data node of
+ *                    the overlay (installed image); -DFG100F_PERSIST
+ *                    gives the same device tree
+ *   -DFG100F_STRICT  eMMC guard strictly read-only: no write window, no
+ *                    sector-0 bytes, no rootfs_data node; the system runs
+ *                    from RAM (test images booted with [R])
+ *
+ * FG100F_P2_START: start of partition 2 of the eMMC (the slot of image 1,
+ * 524 288 sectors), in 512-byte sectors, read under an image without it
+ * (/sys/block/mmcblk0/mmcblk0p2/start: 786440, the value of the 40F and
+ * the 80F). The same value is FGT100F_SLOT_LBA in
+ * base-files/lib/upgrade/platform.sh.
+ *
+ * FG100F_CONTAINER_SECTORS: size of the container at the head of the
+ * slot (FORTIGATE_CONTAINER_SECTORS of the device in fsoc4.mk, which must
+ * give the same value): 65528 sectors (32 764 KiB), rootfs_data from
+ * sector L2 + 65536 of the eMMC, the only geometry of this board.
+ */
+#if defined(FG100F_P2_START) && defined(FG100F_STRICT)
+#error "FG100F_P2_START and FG100F_STRICT together"
+#endif
+#if defined(FG100F_PERSIST) && defined(FG100F_STRICT)
+#error "FG100F_PERSIST and FG100F_STRICT together"
+#endif
+#ifndef FG100F_STRICT
+#ifndef FG100F_P2_START
+#define FG100F_P2_START 786440
+#endif
+#ifndef FG100F_PERSIST
+#define FG100F_PERSIST
+#endif
+#endif
+#ifdef FG100F_P2_START
+#if ((FG100F_P2_START) % 8) != 0
+#error "FG100F_P2_START: not a multiple of 8 sectors (4 KiB pages of rootfs_data)"
+#endif
+#if (FG100F_P2_START) < 1 || (FG100F_P2_START) + 524288 > 7634944
+#error "FG100F_P2_START: partition 2 out of the eMMC (7 634 944 sectors)"
+#endif
+#endif
+
+#ifndef FG100F_CONTAINER_SECTORS
+#define FG100F_CONTAINER_SECTORS 65528
+#endif
+#if (FG100F_CONTAINER_SECTORS) == 65528
+#define FG100F_RD_OFS 65536
+#else
+#error "FG100F_CONTAINER_SECTORS: not 65528 sectors"
+#endif
+#define FG100F_RD_SECTORS (524288 - (FG100F_RD_OFS))
+
+/ {
+	model = "Fortinet FortiGate 100F";
+	compatible = "fortinet,fg100f", "fortinet,fsoc4";
+
+	chosen {
+		stdout-path = "serial0:9600n8";
+	};
+
+	/*
+	 * The first bank of the RAM, the node of the stock device tree to
+	 * the letter (same name, same cells): 0 to 0xE97FFFFF. The boot
+	 * loader adds the second bank itself when there is one (second
+	 * generation: <1 0 1 0>, 4 GiB at 4 GiB, read under the stock
+	 * firmware in /proc/device-tree/memory/reg, the stock image having
+	 * the first bank only). Nothing is reserved above this bank: the
+	 * DDR window of the network processor (0xEAC00000 to 0xFFFFFFFF,
+	 * NP addresses) and the 20 MiB below it (0xE9800000 to 0xEABFFFFF)
+	 * stay out of the RAM of Linux, as under the stock firmware.
+	 */
+	memory {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0xe9800000>;
+	};
+
+	/*
+	 * Reset button (low bank line 4, low while pressed), polled, as on
+	 * the 40F and the 80F: taken by gpio-button-hotplug
+	 * (/etc/rc.button/reset). The line is read only (input left by the
+	 * boot loader, its direction is never written).
+	 */
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		button-reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	/*
+	 * The two power supplies, read only, as the two power inputs of the
+	 * 80F: /sys/class/gpio/psu1/value and psu2/value, 1 = supply present
+	 * and good (both lines active low). PSU 1 is low bank line 22 and
+	 * PSU 2 high bank line 26: unplugging the input of PSU 1 clears
+	 * psu1, plugging PSU 2 sets psu2. Levels to read, not keys: no event
+	 * at boot nor on a change. Inputs left by the boot loader, never
+	 * driven.
+	 */
+	power-inputs {
+		compatible = "gpio-export";
+
+		psu1 {
+			gpio-export,name = "psu1";
+			gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
+		};
+
+		psu2 {
+			gpio-export,name = "psu2";
+			gpios = <&gpio1 26 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	aliases {
+		led-boot = &led_status_green;
+		led-failsafe = &led_status_red;
+		led-running = &led_status_green;
+		led-upgrade = &led_status_red;
+	};
+
+	/*
+	 * STATUS, HA and ALARM bicolour LEDs of the front panel: low bank
+	 * lines 0-3, 5 and 6 (fortinet,output-lines), all active high, left
+	 * outputs at 0 by the boot loader. Test reading of 2026-12-21 (one
+	 * line driven high at a time, seen on the front panel): line 0
+	 * STATUS green, line 1 STATUS red, line 2 HA green, line 3 HA red,
+	 * line 5 ALARM orange, line 6 ALARM red. The two lines of one LED
+	 * driven high together light nothing (LED dies wired back to back):
+	 * one colour at a time. POWER is lit by the supply itself, with no
+	 * line. STATUS green is lit for a running unit, the others are off.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led_status_green: led-status-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 0 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+
+		led_status_red: led-status-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 1 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-ha-green {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "ha";
+			gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-ha-red {
+			color = <LED_COLOR_ID_RED>;
+			function = "ha";
+			gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-alarm-orange {
+			color = <LED_COLOR_ID_ORANGE>;
+			function = LED_FUNCTION_ALARM;
+			gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		led-alarm-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_ALARM;
+			gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+
+	/* Rate not known yet: the 40F value, at most 100 MHz expected. */
+	sdhi_clk: clock-sdhi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <90909090>;
+	};
+
+#ifdef FG100F_PERSIST
+	/*
+	 * Writable file system of the slot of image 1, on the eMMC, for
+	 * user space, as on the 40F and the 80F: the rest of partition 2
+	 * after the container (sectors L2 + R to L2 + 524287,
+	 * L2 = FG100F_P2_START, R = FG100F_RD_OFS)
+	 */
+	rootfs-data {
+		compatible = "fortinet,disk-rootfs-data";
+		/* 3 817 472 KiB (/proc/partitions) */
+		fortinet,disk-sectors = /bits/ 64 <7634944>;
+		fortinet,rootfs-data = <((FG100F_P2_START) + FG100F_RD_OFS) FG100F_RD_SECTORS>;
+	};
+#endif
+};
+
+/*
+ * Eight cores in two groups of four, as on the 80F (same nodes in the
+ * stock device trees of both boards): cores 4 to 7 (MPIDR 0x100 to
+ * 0x103) are released by the FortiSOC4 spin-table code (patch 346) at
+ * their rank 4 to 7; each group has its own L2 cache. The nodes are in
+ * rank order (the logical CPU number must equal the rank).
+ */
+&{/cpus} {
+	cpu4: cpu@100 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x100>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+	};
+
+	cpu5: cpu@101 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x101>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+	};
+
+	cpu6: cpu@102 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x102>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+	};
+
+	cpu7: cpu@103 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x103>;
+		enable-method = "spin-table";
+		cpu-release-addr = <0x0 0x20000000>;
+		next-level-cache = <&l2_1>;
+	};
+
+	l2_1: l2-cache1 {
+		compatible = "cache";
+		cache-level = <2>;
+		cache-unified;
+	};
+
+	cpu-map {
+		cluster0 {
+			core0 {
+				cpu = <&cpu0>;
+			};
+			core1 {
+				cpu = <&cpu1>;
+			};
+			core2 {
+				cpu = <&cpu2>;
+			};
+			core3 {
+				cpu = <&cpu3>;
+			};
+		};
+
+		cluster1 {
+			core0 {
+				cpu = <&cpu4>;
+			};
+			core1 {
+				cpu = <&cpu5>;
+			};
+			core2 {
+				cpu = <&cpu6>;
+			};
+			core3 {
+				cpu = <&cpu7>;
+			};
+		};
+	};
+};
+
+/*
+ * Bank 0 of the GPIO: 24 lines and a window of 0x80 bytes in the stock
+ * device tree of this board. Line 23 selects the TPM on the boot flash
+ * port (chip select 1 of the stock device tree). Lines usable here: 4
+ * (reset button) and 22 (power supply 1), read only; 0-3, 5 and 6, the
+ * front panel LEDs (see leds above), which may be driven, the boot loader
+ * leaves them outputs; and 8, PERST# of the PCIe slot of the switch (low =
+ * asserted), driven by pcie-fsoc4 at stage=1 only, as on the FortiWiFi
+ * 40F. These are the only lines that may be driven
+ * (fortinet,output-lines). Every other line is reserved, never requested:
+ * 7, 11 and 15 (PHY reset, written by the network processor driver
+ * itself), 23 (TPM select) and the lines whose wiring is not known yet.
+ */
+&gpio0 {
+	reg = <0x0 0xf501f500 0x0 0x80>;
+	ngpios = <24>;
+	gpio-reserved-ranges = <7 1>, <9 13>, <23 9>;
+	fortinet,output-lines = <0x16f>;
+};
+
+&gic {
+	#address-cells = <0>;
+};
+
+/*
+ * Boot flash, read only. The controller driver takes the flash only when
+ * its identification and status, read twice through the command port,
+ * are equal and name a Macronix flash of 2 MiB with write enable and
+ * write in progress clear; otherwise nothing is read and no MTD device is
+ * created. Its operations are reads only (any other is refused before a
+ * register is accessed), and the one partition, the boot loader area of
+ * the stock firmware (2 MiB, as in its MTD table), is read-only. The TPM
+ * select line (line 23 of gpio0) stays reserved and is not driven: no TPM
+ * path. The base MAC address of the board is in the factory block of
+ * this area, at the offset of the 40F and the 80F.
+ */
+&boot_spi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "uboot";
+				reg = <0x0 0x200000>;
+				read-only;
+
+				/*
+				 * Base MAC address of the board, 6 bytes in the
+				 * factory block of the boot loader area (the
+				 * same address as the boot loader environment
+				 * gives): the network processor node takes it
+				 * with offset 0 and its driver gives port n of
+				 * its table the base + n.
+				 */
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					macaddr_uboot_1fd880: macaddr@1fd880 {
+						compatible = "mac-base";
+						reg = <0x1fd880 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * fsoc3-wdt is a module loaded at boot; procd arms the watchdog as soon
+ * as /dev/watchdog exists (same block as on the 40F and the 80F).
+ */
+&wdt {
+	status = "okay";
+};
+
+/*
+ * Second UART (UART1, SPI 11, the 8250_em driver of ttyS0), ttyS1 by the
+ * serial1 alias of fsoc4.dtsi, as on the 40F: the stock device tree of
+ * this board describes it, its connector is not known. Enabled only,
+ * nothing is sent to it: no getty (the console stays ttyS0 at 9600,
+ * stdout-path above), no child node.
+ */
+&uart1 {
+	status = "okay";
+};
+
+/*
+ * USB host port (xHCI at 0xf3008000, the node of the stock device tree,
+ * the same on the 40F and the 80F): xhci-fsoc4 is a module loaded at boot
+ * after xhci-plat-hcd (it writes the system manager, then INTEN.XHC of the
+ * host glue). No supply line is described: the stock device tree of this
+ * board has none, as those of the 40F and the 80F.
+ */
+&usb_glue {
+	status = "okay";
+};
+
+/*
+ * Read-only buses: the driver refuses any write by default (register
+ * pointer of a read only). The RTC (i2c1 0x51), the clock generator
+ * (i2c0 0x68) and the SFP muxes are not described; the buses are read
+ * with the i2cdetect (-r) and i2cget applets of busybox.
+ *
+ * One exception on i2c0: the fan control registers of the NCT7802Y
+ * (0x28), one byte at a time, on request only (hwmon attributes, i2cset):
+ * duty cycles of fans 1 and 2 (0x60-0x61), SmartFan enable (0x64), step
+ * up and down times (0x6e-0x6f), SmartFan curves of fans 1 and 2
+ * (0x80-0x88, 0x90-0x98). Nothing is written at boot: the curve set by
+ * the boot loader stays in force until a request. Every other register
+ * of the chip (bank, start, mode, enables, limits, alarms, curve of the
+ * unused third fan) and every other device stay read only. Those
+ * registers are lost at power off: the boot loader sets them again.
+ */
+&i2c0 {
+	status = "okay";
+	fortinet,writable-address = <0x28>;
+	fortinet,writable-registers = <0x60 0x61>, <0x64 0x64>, <0x6e 0x6f>,
+				      <0x80 0x88>, <0x90 0x98>;
+
+	/*
+	 * NCT7802Y hardware monitor of the stock device tree (temperatures,
+	 * voltages, fan speeds), hwmon driver nct7802. No channel node: no
+	 * sensor configuration is given. Its probe sets three enable bits
+	 * when they are clear (start of the converter, local temperature,
+	 * Vcore and VCC monitoring); those registers are outside the
+	 * writable window, such a write is refused and the probe then
+	 * fails. The boot loader sets those bits: the probe writes nothing.
+	 */
+	nct7802@28 {
+		compatible = "nuvoton,nct7802";
+		reg = <0x28>;
+	};
+};
+
+&i2c1 {
+	status = "okay";
+};
+
+&{/soc} {
+	/*
+	 * Second GPIO bank (32 lines, window of 0x80 bytes, as the stock
+	 * device tree), registered read only as the first: line 26 (power
+	 * supply 2) only, read; every other line reserved, never requested.
+	 * The PHY reset lines of this bank (25, 24, 14) are driven by the
+	 * network processor driver only.
+	 */
+	gpio1: gpio@f501f580 {
+		compatible = "fortinet,fsoc4-gpio";
+		reg = <0x0 0xf501f580 0x0 0x80>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		ngpios = <32>;
+		gpio-reserved-ranges = <0 26>, <27 5>;
+	};
+
+	/*
+	 * eMMC controller, same family as on the 40F and the 80F: PIO only,
+	 * 4-bit bus, slow clock whatever the source rate, no SD/SDIO
+	 * probing, read-only (core guard: read commands only). 7 634 944
+	 * sectors on the second generation (/proc/partitions under the stock
+	 * firmware and under OpenWrt). With FG100F_P2_START (not STRICT):
+	 * the windows of the installer, sector 0 and the slot (partition 2),
+	 * opened without arming; with FG100F_PERSIST also the persistent
+	 * window of rootfs_data (sectors L2 + R to L2 + 524287,
+	 * R = FG100F_RD_OFS, after the container at sectors L2 to
+	 * L2 + FG100F_CONTAINER_SECTORS - 1), as on the 40F and the 80F. In
+	 * sector 0, only the name and build number of image 1 and the active
+	 * flags of partitions 1 and 2 may change.
+	 */
+	mmc@f3010000 {
+		compatible = "fortinet,fsoc4-sdhi", "fortinet,fsoc3-sdhi";
+		reg = <0x0 0xf3010000 0x0 0x2000>;
+		interrupts = <GIC_SPI 148 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&sdhi_clk>;
+		bus-width = <4>;
+		max-frequency = <12500000>;
+		non-removable;
+		no-sdio;
+		no-sd;
+		fortinet,force-ro;
+		fortinet,sysmgr = <&sysmgr>;
+#ifdef FG100F_P2_START
+		fortinet,write-windows = <0 1>, <(FG100F_P2_START) 524288>;
+		fortinet,sector0-bytes = <0x30 32>, <0x12c 4>, <0x1be 1>, <0x1ce 1>;
+#ifdef FG100F_PERSIST
+		fortinet,persistent-windows = <((FG100F_P2_START) + FG100F_RD_OFS) FG100F_RD_SECTORS>;
+#endif
+#endif
+	};
+
+	/*
+	 * NP6XLite network processor: the register window and the
+	 * system-controller view, as on the 40F and the 80F (same SoC). The
+	 * driver (fortinet-np6xlite) takes the board from the root compatible
+	 * (fortinet,fg100f): dmz on MAC port 10 and mgmt on MAC port 14, each
+	 * on a BCM50220 PHY; the 26 other ports sit behind a switch on MAC
+	 * port 18, not handled. The driver resets the PHYs (lines 15,
+	 * 7 and 11 of the low GPIO bank, then 25, 24 and 14 of the high bank
+	 * set high, as the stock firmware) and brings up dmz and mgmt. Its
+	 * DDR window (0xEAC00000 to 0xFFFFFFFF, NP addresses) is above the
+	 * RAM of Linux (memory node). Port addresses: the base MAC address
+	 * of the board (boot flash) + the index of the port in the table of
+	 * the driver (dmz 0, mgmt 1). Interrupts: one line per
+	 * host receive queue (SPI 48-55, eight CPUs) and the error line (SPI
+	 * 56), as on the 80F.
+	 */
+	np: ethernet@f5000000 {
+		compatible = "fortinet,fsoc4-np6xlite";
+		reg = <0x0 0xf5000000 0x0 0x100000>,
+		      <0x0 0xfc000300 0x0 0x200>;
+		nvmem-cells = <&macaddr_uboot_1fd880 0>;
+		nvmem-cell-names = "mac-address";
+		interrupts = <GIC_SPI 48 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 49 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 50 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 51 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 52 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 53 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 54 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 55 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 56 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "hif0", "hif1", "hif2", "hif3", "hif4",
+				  "hif5", "hif6", "hif7", "err";
+		/*
+		 * The host queues snoop the CPU caches through the CCI-500
+		 * (same SoC as the 40F and the 80F).
+		 */
+		dma-coherent;
+
+		/* the 10G link to the switch, conduit of its DSA ports */
+		np_uplink: uplink {
+		};
+	};
+
+	/*
+	 * Random number generator of the NP6XLite, the node of the 40F and
+	 * the 80F (same SoC, same block): its 16 registers inside the window
+	 * of the network driver, mapped without claiming it, and the clock
+	 * gate status words of the crypto block of the NP, read only. Neither
+	 * range overlaps the two GPIO banks of this board (0x80 bytes each
+	 * from 0xf501f500). fsoc4-trng is loaded at boot after the network
+	 * driver with stage=4 (enable, 64 words checked, hwrng registered).
+	 */
+	trng@f501f980 {
+		compatible = "fortinet,fsoc4-trng";
+		reg = <0x0 0xf501f980 0x0 0x80>,
+		      <0x0 0xf501e000 0x0 0x18>;
+	};
+
+	/*
+	 * PCIe root complex, as on the FortiWiFi 40F (same SoC, same block,
+	 * the same node in the stock device trees of both boards): register
+	 * block at 0xf3000000 (8 KiB), 32-bit memory window
+	 * 0xf0000000-0xf0ffffff, 64-bit prefetchable window
+	 * 0xfc0000000-0xfcfffffff, no I/O; legacy INTx on SPI 16. The card is
+	 * the switch of the front ports, BCM53346 (PCI id 14e4:8346, functions
+	 * 0 and 1, all their BARs 64-bit prefetchable, in the second window
+	 * under the stock firmware). PERST# is line 8 of the low GPIO bank,
+	 * as on the FortiWiFi 40F, pulsed by the bring-up. The driver of the
+	 * switch (bcm5334x-dsa) only reads the switch with readonly=1, the
+	 * default of the module; loaded at boot with readonly=0 (the package
+	 * sets it), it sets the switch up and creates the DSA ports below.
+	 */
+	pcie: pcie@f3000000 {
+		compatible = "fortinet,fsoc4-pcie";
+		device_type = "pci";
+		reg = <0x0 0xf3000000 0x0 0x2000>;
+		reg-names = "csr";
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+		bus-range = <0x0 0x1>;
+		ranges = <0x02000000 0x0 0xf0000000 0x0 0xf0000000 0x0 0x01000000>,
+			 <0x43000000 0xf 0xc0000000 0xf 0xc0000000 0x0 0x10000000>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 2 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 3 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 4 &gic GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>;
+		reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+		fortinet,sysmgr = <&sysmgr>;
+
+		/* the root port, a PCI bridge (00:00.0) */
+		pcie@0,0 {
+			device_type = "pci";
+			reg = <0x0000 0 0 0 0>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges;
+
+			/*
+			 * BCM53346, function 0 (01:00.0). Its DSA ports: the
+			 * 16 GE ports with an internal PHY and the two SFP+
+			 * cages (link from their 10G lane), user port i being
+			 * the i-th port of the driver's layout for this board,
+			 * and the CPU port, XL port 28 to the NP. The PHYs are
+			 * found on the MDIO bus of the switch.
+			 */
+			ethernet-switch@0,0 {
+				reg = <0x0000 0 0 0 0>;
+
+				dsa {
+					compatible = "brcm,bcm5334x-dsa";
+					dsa,member = <0 0>;
+
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						port@0 {
+							reg = <0>;
+							label = "port1";
+							nvmem-cells = <&macaddr_uboot_1fd880 6>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@1 {
+							reg = <1>;
+							label = "port2";
+							nvmem-cells = <&macaddr_uboot_1fd880 7>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@2 {
+							reg = <2>;
+							label = "wan1";
+							nvmem-cells = <&macaddr_uboot_1fd880 2>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@3 {
+							reg = <3>;
+							label = "wan2";
+							nvmem-cells = <&macaddr_uboot_1fd880 3>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@4 {
+							reg = <4>;
+							label = "ha1";
+							nvmem-cells = <&macaddr_uboot_1fd880 4>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@5 {
+							reg = <5>;
+							label = "ha2";
+							nvmem-cells = <&macaddr_uboot_1fd880 5>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@6 {
+							reg = <6>;
+							label = "port3";
+							nvmem-cells = <&macaddr_uboot_1fd880 8>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@7 {
+							reg = <7>;
+							label = "port4";
+							nvmem-cells = <&macaddr_uboot_1fd880 9>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@8 {
+							reg = <8>;
+							label = "port5";
+							nvmem-cells = <&macaddr_uboot_1fd880 10>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@9 {
+							reg = <9>;
+							label = "port6";
+							nvmem-cells = <&macaddr_uboot_1fd880 11>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@10 {
+							reg = <10>;
+							label = "port7";
+							nvmem-cells = <&macaddr_uboot_1fd880 12>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@11 {
+							reg = <11>;
+							label = "port8";
+							nvmem-cells = <&macaddr_uboot_1fd880 13>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@12 {
+							reg = <12>;
+							label = "port9";
+							nvmem-cells = <&macaddr_uboot_1fd880 14>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@13 {
+							reg = <13>;
+							label = "port10";
+							nvmem-cells = <&macaddr_uboot_1fd880 15>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@14 {
+							reg = <14>;
+							label = "port11";
+							nvmem-cells = <&macaddr_uboot_1fd880 16>;
+							nvmem-cell-names = "mac-address";
+						};
+
+						port@15 {
+							reg = <15>;
+							label = "port12";
+							nvmem-cells = <&macaddr_uboot_1fd880 17>;
+							nvmem-cell-names = "mac-address";
+						};
+						/* SFP+ cages, 10G only, no PHY */
+						port@16 {
+							reg = <16>;
+							label = "x1";
+							nvmem-cells = <&macaddr_uboot_1fd880 18>;
+							nvmem-cell-names = "mac-address";
+							phy-mode = "10gbase-r";
+							managed = "in-band-status";
+						};
+						port@17 {
+							reg = <17>;
+							label = "x2";
+							nvmem-cells = <&macaddr_uboot_1fd880 19>;
+							nvmem-cell-names = "mac-address";
+							phy-mode = "10gbase-r";
+							managed = "in-band-status";
+						};
+						port@18 {
+							reg = <18>;
+							ethernet = <&np_uplink>;
+							phy-mode = "10gbase-r";
+
+							fixed-link {
+								speed = <10000>;
+								full-duplex;
+							};
+						};
+					};
+				};
+			};
+		};
+	};
+};

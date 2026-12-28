@@ -6,11 +6,12 @@
 # through the write windows of the kernel: an internal USB stick, or
 # the eMMC.
 #
-# 60D, 90D, 60E, 40F and 80F: persistence (FGT_PERSIST). The slot (60D:
-# partition 1, sectors 1-524288 of the stick; 90D: partition 2, sectors
-# 524289-1048576 of the stick; 60E: partition 2, sectors
-# 786440-1310727 of the eMMC; 40F and 80F: partition 2 of the eMMC,
-# from FGT40F_SLOT_LBA / FGT80F_SLOT_LBA below, 524288 sectors) holds the container (the ext file
+# 60D, 90D, 60E, 40F, 80F and 100F: persistence (FGT_PERSIST). The slot
+# (60D: partition 1, sectors 1-524288 of the stick; 90D: partition 2,
+# sectors 524289-1048576 of the stick; 60E: partition 2, sectors
+# 786440-1310727 of the eMMC; 40F, 80F and 100F: partition 2 of the
+# eMMC, from FGT40F_SLOT_LBA / FGT80F_SLOT_LBA / FGT100F_SLOT_LBA below,
+# 524288 sectors) holds the container (the ext file
 # system the boot loader reads, smaller than the slot) followed by
 # rootfs_data, the upper layer of the overlay. The place of
 # rootfs_data is read from the device tree (node
@@ -183,6 +184,35 @@ fgt_board() {
 		# 65528 sectors, rootfs_data from sector 65536
 		FGT_WW_EXPECTED="0+1 $FGT80F_SLOT_LBA+524288 persistent $((FGT80F_SLOT_LBA + 32768))+491520 sector0 0x30+32 0x12c+4 0x1be+1 0x1ce+1|0+1 $FGT80F_SLOT_LBA+524288 persistent $((FGT80F_SLOT_LBA + 65536))+458752 sector0 0x30+32 0x12c+4 0x1be+1 0x1ce+1"
 		;;
+	fortinet,fg100f)
+		# As on the 40F and the 80F (same FortiSOC4, same eMMC
+		# layout): partition 2 starts at sector 786440 (read under an
+		# earlier image), the same value as FG100F_P2_START in the
+		# device tree (fortinet-fg100f.dts), whose windows and
+		# rootfs_data node only exist with it; a STRICT image has
+		# neither and the witness below refuses it. The eMMC holds
+		# 3 817 472 KiB. The header bytes kept unchanged are the ones
+		# of the 60E, the 40F and the 80F
+		FGT100F_SLOT_LBA=786440
+		FGT_BOARD="FortiGate 100F"
+		FGT_DISK_KIND=mmc
+		FGT_MMC_DISK="${FGT_DEV:-/dev}/mmcblk0"
+		FGT_MMC_SLOT="${FGT_DEV:-/dev}/mmcblk0p2"
+		FGT_SLOT_PART=2
+		FGT_SLOT_LBA=$FGT100F_SLOT_LBA
+		FGT_SLOT_SIZE=524288
+		FGT_DISK_SECTORS=7634944
+		FGT_SLOT_IMAGE=1
+		FGT_IMAGE_NAME=FG100F-OpenWrt
+		FGT_IMAGE_MEMBER=FG100F
+		FGT_SLOT_MAKE_DEFAULT=1
+		FGT_PERSIST=1
+		FGT_HEADER_FORBIDDEN="0xdc:1 0x170:1"
+		# One geometry of the slot (FG100F_CONTAINER_SECTORS in the
+		# device tree): a container of 65528 sectors, rootfs_data
+		# from sector 65536 of the slot
+		FGT_WW_EXPECTED="0+1 $FGT100F_SLOT_LBA+524288 persistent $((FGT100F_SLOT_LBA + 65536))+458752 sector0 0x30+32 0x12c+4 0x1be+1 0x1ce+1"
+		;;
 	*)
 		return 1
 		;;
@@ -216,7 +246,7 @@ case "$(board_name)" in
 fortinet,fg60d|fortinet,fg90d)
 	RAMFS_COPY_BIN="$RAMFS_COPY_BIN blockdev cmp head readlink sha256sum mktemp fgt-sector0"
 	;;
-fortinet,fg60e|fortinet,fg40f|fortinet,fg80f|fortinet,fwf40f-3g4g|fortinet,fwf40f|fortinet,fgt40f-3g4g)
+fortinet,fg60e|fortinet,fg40f|fortinet,fg80f|fortinet,fg100f|fortinet,fwf40f-3g4g|fortinet,fwf40f|fortinet,fgt40f-3g4g)
 	RAMFS_COPY_BIN="$RAMFS_COPY_BIN cmp head sha256sum mktemp fgt-sector0"
 	;;
 esac

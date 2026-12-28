@@ -74,6 +74,12 @@ np6xlite-defs :=
 ifeq ($(FORTINET_NP6XLITE_DEBUG),y)
 np6xlite-defs += -DCONFIG_FORTINET_NP6XLITE_DEBUG=1
 endif
+# Diagnostics of the 10G link of a board with an external switch (debugfs
+# xdiag, diag lines of its second MAC port and USXGMII lanes) only with
+# FORTINET_NP6XLITE_XDIAG=y (package option, default n).
+ifeq ($(FORTINET_NP6XLITE_XDIAG),y)
+np6xlite-defs += -DCONFIG_FORTINET_NP6XLITE_XDIAG=1
+endif
 
 # Per-object flags are keyed by the path of the object below this directory.
 CFLAGS_np4lite/np4lite-core.o := $(np4lite-defs)

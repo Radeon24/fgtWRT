@@ -178,7 +178,7 @@ return view.extend({
 		if (fan?.experimental)
 			s.description = _('Fan control on this model is experimental: watch the temperatures after changing the profile.');
 
-		if (fan?.strategy == 'smartfan')
+		if (fan?.strategy == 'smartfan' || fan?.strategy == 'points')
 			s.description = (s.description ? s.description + ' ' : '') +
 				_('The profiles program the temperature table of the fan controller, which then regulates the fan by itself from the board sensor, at full speed above the last point of the table.');
 		else if (fan && fan.critical == null)
@@ -187,16 +187,17 @@ return view.extend({
 
 		o = s.option(form.ListValue, 'profile', _('Profile'));
 		o.value('default', _('default (firmware)'));
-		for (const p of [ 'quiet', 'medium', 'full' ])
+		for (const p of [ 'dyn', 'quiet', 'medium', 'full' ])
 			if (fan?.profiles?.[p])
 				o.value(p, {
+					dyn: _('dynamic (CPU and board sensors)'),
 					quiet: _('quiet'),
 					medium: _('medium'),
 					full: _('full speed')
 				}[p]);
 		if (fan?.custom)
 			o.value('custom', _('custom (three points)'));
-		o.default = 'default';
+		o.default = fan?.default_profile ?? 'default';
 
 		if (fan?.custom)
 			this.renderCustom(s, fan, st);

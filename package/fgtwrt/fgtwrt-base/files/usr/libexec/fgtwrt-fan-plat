@@ -1,0 +1,694 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# fgtwrt-fan-plat: dynamic plateau of a "points" fan profile, run by
+# /etc/init.d/fgtwrt as a procd instance next to the profile.
+#
+# The fan chip follows its own temperature to duty cycle tables (one per
+# channel, five points). The profile sets point 4 once; point 5 is the
+# firmware one. This daemon only moves points 1 to 3 of every channel
+# together, to one duty cycle P (the plateau): the chip then drives the
+# fans at P from the temperature of point 1 up to that of point 4, then
+# raises them on its own along points 4 and 5. P follows the highest
+# temperature of the board sensors (CPU, board, switch) through a curve:
+# raised at once, lowered only once the temperature is HYST degrees below
+# the step. If this daemon stops or hangs, the last plateau stays and the
+# chip still raises the fans from point 4 on: outside an alarm, points 4
+# and 5 and the temperatures of the table are not written here; point 5,
+# the mode (pwmN_enable) and the duty cycle (pwmN) never are. A sensor
+# marked "limit" does not move the plateau: only its limit is checked.
+#
+# Writes: pwmN_auto_point{1,2,3}_pwm outside an alarm, also
+# pwmN_auto_point4_pwm and pwmN_auto_point{1,2,3,4}_temp for the alarm
+# table and back, through hwmon; for each kind (duty cycles,
+# temperatures), the points to lower are written from point 1 up, the
+# points to raise from the highest down, so that the table stays
+# ascending after every write; duty cycles are raised first and lowered
+# last; each write is read back. The table of every channel must be
+# ascending at start (points 1 to 5) and the plateau never goes above
+# point 4.
+#
+# Alarm: a sensor at or above its limit, a required sensor that cannot be
+# read (a negative reading included), a fan below RPM on two readings in a
+# row. With the firmware table of the board (-D), every channel takes the
+# firmware temperatures of points 1 to 4 and the firmware duty cycles,
+# each one raised to point 4 of the profile at least (so never below the
+# plateau, nor below the firmware table); without -D, points 1 to 3 take
+# the value of point 4. The profile comes back once every sensor is HYST
+# degrees below its limit and the fans turn, at the plateau of point 4,
+# lowered by the curve from there. A sensor marked optional is looked up
+# at every step (a driver loaded after the daemon is taken as soon as its
+# hwmon device shows up) and ignored while it is absent or unreadable.
+#
+# Failure (bad arguments or table, a required sensor absent or unreadable
+# at start, exit 2): with -D, the firmware table is put back on every
+# channel first. A respawn keeps the profile kept by the first run; a
+# firmware table found with no profile kept (a previous run failed before
+# keeping it) is not taken for a profile: exit 2 again.
+#
+# Exit (TERM, INT, HUP): points 1 to 4 and their temperatures of every
+# channel are put back to the values found when the daemon first took the
+# channel (kept in "<state dir>/plat-pwmN.start" and ".table", so a
+# respawn after a crash puts back the profile values, not the last
+# plateau nor the alarm table), then the files are removed.
+#
+# Usage: fgtwrt-fan-plat -c PWM [-c PWM ...]
+#                        -t "HWMON INPUT MAX [optional] [limit]"
+#                        [-t ...] -L CURVE [-f FAN ...] [-r RPM] [-m MIN]
+#                        [-H HYST] [-i SECONDS] [-s DIR] [-D VALUES] [-1]
+#   -c   sysfs path of a pwmN whose points 1 to 3 take the plateau
+#   -t   a temperature: hwmon name, input number (tempN_input), limit in
+#        degrees C, "optional" for a sensor that may be absent, "limit"
+#        for a sensor whose limit is checked but that the curve ignores;
+#        at least one required sensor and one sensor of the curve
+#   -L   "T:P T:P ...": degrees C (ascending) to plateau (ascending, from
+#        MIN to the value of point 4, a lower one raised to MIN with a
+#        warning); below the first point, MIN
+#   -f   sysfs path of a fanN_input (stall detection)
+#   -r   lowest fan speed, RPM (default 1000)
+#   -m   lowest plateau (default 64)
+#   -H   hysteresis in degrees C before lowering, and below every limit
+#        before the end of an alarm (default 3)
+#   -i   polling interval in seconds (default 5)
+#   -s   state directory (default /var/run/fgtwrt)
+#   -D   firmware table of the board: "pwmN_auto_pointK_pwm V" and
+#        "pwmN_auto_pointK_temp V" (millidegrees) entries, K 1 to 4,
+#        separated by commas (as fgtwrt-fan -D); a channel without its
+#        eight entries takes the alarm without -D
+#   -1   one step, no loop, nothing put back, no file written (tests;
+#        previous low fan readings in FGTWRT_PLAT_LOW, an alarm still held
+#        in FGTWRT_PLAT_ALARM=1, the profile in FGTWRT_PLAT_START_pwmN =
+#        "P1 P2 P3 P4 T1 T2 T3 T4", else the table read)
+
+. "${FGTWRT_LIB:-/lib/functions/fgtwrt.sh}"
+
+CHANNELS=
+TEMPS=
+CURVE=
+FANS=
+RPM=1000
+MIN=64
+HYST=3
+INTERVAL=5
+SDIR=/var/run/fgtwrt
+FACTORY=
+ONCE=0
+# Set once the channels and the firmware table are known: a failure then
+# puts the firmware table back (fail_safe).
+SAFE=0
+NL='
+'
+
+log() {
+	logger -t fgtwrt-fan-plat -p "daemon.$1" "$2"
+	[ -z "$FGTWRT_FAN_STDERR" ] || echo "fgtwrt-fan-plat: $2" >&2
+}
+
+die() {
+	log err "$1"
+	[ "$SAFE" = 0 ] || fail_safe
+	exit 2
+}
+
+is_uint() {
+	case "$1" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+# Leading zeros dropped (ash reads 010 as octal).
+strip0() {
+	local x="${1#"${1%%[!0]*}"}"
+	echo "${x:-0}"
+}
+
+while getopts "c:t:L:f:r:m:H:i:s:D:1" opt; do
+	case "$opt" in
+	c) CHANNELS="$CHANNELS $OPTARG" ;;
+	t) TEMPS="$TEMPS$OPTARG$NL" ;;
+	L) CURVE="$OPTARG" ;;
+	f) FANS="$FANS $OPTARG" ;;
+	r) RPM="$OPTARG" ;;
+	m) MIN="$OPTARG" ;;
+	H) HYST="$OPTARG" ;;
+	i) INTERVAL="$OPTARG" ;;
+	s) SDIR="$OPTARG" ;;
+	D) FACTORY="$OPTARG" ;;
+	1) ONCE=1 ;;
+	*) die "usage: see the header of $0" ;;
+	esac
+done
+
+[ -n "$CHANNELS" ] || die "no channel (-c)"
+[ -n "$TEMPS" ] || die "no temperature (-t)"
+[ -n "$CURVE" ] || die "no curve (-L)"
+for v in "$RPM" "$MIN" "$HYST" "$INTERVAL"; do
+	is_uint "$v" && [ "${#v}" -le 5 ] || die "not an unsigned integer: '$v'"
+done
+[ "$INTERVAL" -ge 1 ] || die "interval below 1 s"
+[ "$MIN" -le 255 ] || die "lowest plateau above 255: $MIN"
+
+# Point N of a channel, nothing if unreadable.
+pt() {
+	local v
+	v="$(cat "${1}_auto_point${2}_pwm" 2>/dev/null)"
+	is_uint "$v" && echo "$v"
+}
+
+# Temperature of point N of a channel (millidegrees), nothing if
+# unreadable.
+ptt() {
+	local v
+	v="$(cat "${1}_auto_point${2}_temp" 2>/dev/null)"
+	is_uint "$v" && echo "$v"
+}
+
+# Name of a channel usable in a variable name (pwmN).
+chan() {
+	case "${1##*/}" in
+	pwm[0-9]|pwm[0-9][0-9]) echo "${1##*/}" ;;
+	*) return 1 ;;
+	esac
+}
+
+for pwm in $CHANNELS; do
+	chan "$pwm" > /dev/null || die "bad channel '$pwm'"
+done
+
+# Firmware table of every channel (-D): FD_pwmN = duty cycles of points 1
+# to 4, FT_pwmN = their temperatures (millidegrees); both empty unless the
+# eight entries are there and each list is ascending.
+for pwm in $CHANNELS; do
+	c="$(chan "$pwm")"
+	d=
+	t=
+	prev=0
+	prevt=0
+	for n in 1 2 3 4; do
+		v="$(echo "$FACTORY" | tr ',' '\n' | sed -n "s/^ *${c}_auto_point${n}_pwm \([0-9][0-9]*\) *\$/\1/p" | head -n 1)"
+		w="$(echo "$FACTORY" | tr ',' '\n' | sed -n "s/^ *${c}_auto_point${n}_temp \([0-9][0-9]*\) *\$/\1/p" | head -n 1)"
+		if [ -z "$v" ] || [ -z "$w" ] || [ "${#v}" -gt 3 ] || [ "${#w}" -gt 6 ]; then
+			d=; t=; break
+		fi
+		v="$(strip0 "$v")"
+		w="$(strip0 "$w")"
+		if [ "$v" -lt "$prev" ] || [ "$v" -gt 255 ] || [ "$w" -lt "$prevt" ] || [ "$w" -gt 100000 ]; then
+			[ -z "$FACTORY" ] || log warning "${c}: firmware table not ascending, alarm without it"
+			d=; t=; break
+		fi
+		prev="$v"; prevt="$w"
+		d="$d${d:+ }$v"; t="$t${t:+ }$w"
+	done
+	[ -n "$d" ] || [ -z "$FACTORY" ] || log warning "${c}: no firmware table in -D, alarm at point 4"
+	eval "FD_$c=\"\$d\"; FT_$c=\"\$t\""
+done
+
+# put_table PWM "D1 D2 D3 D4" "T1 T2 T3 T4": duty cycles and temperatures
+# (millidegrees) of points 1 to 4 of a channel, each one written only if
+# it differs and read back; both lists ascending and at most point 5.
+# Duty cycles raised first (from point 4 down), then the temperatures
+# (lowered from point 1 up, raised from point 4 down), then the duty
+# cycles lowered (from point 1 up): the table stays ascending after every
+# write.
+put_table() {
+	local pwm="$1" d="$2" t="$3" p5 t5 rc=0 v prev pass
+	p5="$(pt "$pwm" 5)"
+	t5="$(ptt "$pwm" 5)"
+	prev=0
+	for v in $d $p5; do
+		is_uint "$v" && [ "$v" -ge "$prev" ] || { prev=x; break; }
+		prev="$v"
+	done
+	[ "$prev" != x ] && set -- $d && [ $# = 4 ] || {
+		log err "${pwm##*/}: duty cycles '$d' do not fit below point 5 (${p5:-?}), nothing written"
+		return 1
+	}
+	prev=0
+	for v in $t $t5; do
+		is_uint "$v" && [ "$v" -ge "$prev" ] || { prev=x; break; }
+		prev="$v"
+	done
+	[ "$prev" != x ] && set -- $t && [ $# = 4 ] || {
+		log err "${pwm##*/}: temperatures '$t' do not fit below point 5 (${t5:-?}), nothing written"
+		return 1
+	}
+	for pass in "pwm up 4321" "temp down 1234" "temp up 4321" "pwm down 1234"; do
+		set -- $pass
+		table_pass "$pwm" "$1" "$2" "$3" "$([ "$1" = pwm ] && echo "$d" || echo "$t")" || rc=1
+	done
+	return $rc
+}
+
+# table_pass PWM pwm|temp up|down ORDER "A1 A2 A3 A4": one pass of
+# put_table.
+table_pass() {
+	local pwm="$1" kind="$2" dir="$3" order="$4" vals="$5" i v cur a rc=0
+	for i in $(echo "$order" | sed 's/./& /g'); do
+		set -- $vals
+		eval v=\${$i}
+		a="${pwm}_auto_point${i}_$kind"
+		cur="$(cat "$a" 2>/dev/null)"
+		is_uint "$cur" || { log err "cannot read ${a##*/}"; return 1; }
+		if [ "$dir" = up ]; then [ "$v" -gt "$cur" ] || continue
+		else [ "$v" -lt "$cur" ] || continue; fi
+		echo "$v" > "$a" 2>/dev/null && [ "$(cat "$a" 2>/dev/null)" = "$v" ] ||
+			{ log err "cannot write ${a##*/}=$v"; rc=1; }
+	done
+	return $rc
+}
+
+# Firmware table back on every channel that has one (failure of the
+# daemon): the fans then follow the board sensor as the firmware set them.
+fail_safe() {
+	local pwm c d t
+	SAFE=0
+	for pwm in $CHANNELS; do
+		c="$(chan "$pwm")" || continue
+		eval "d=\"\$FD_$c\"; t=\"\$FT_$c\""
+		[ -n "$d" ] || continue
+		if put_table "$pwm" "$d" "$t"; then
+			log notice "${c}: firmware fan table put back"
+		else
+			log err "${c}: cannot put the firmware fan table back"
+		fi
+	done
+}
+SAFE=1
+
+# Every channel: points 1 to 5 readable and ascending.
+for pwm in $CHANNELS; do
+	prev=0
+	for n in 1 2 3 4 5; do
+		v="$(pt "$pwm" $n)"
+		[ -n "$v" ] || die "cannot read ${pwm##*/}_auto_point${n}_pwm"
+		[ "$v" -ge "$prev" ] || die "${pwm##*/}: table not ascending at point $n ($v after $prev)"
+		prev="$v"
+	done
+	prev=0
+	for n in 1 2 3 4 5; do
+		v="$(ptt "$pwm" $n)"
+		[ -n "$v" ] || die "cannot read ${pwm##*/}_auto_point${n}_temp"
+		[ "$v" -ge "$prev" ] || die "${pwm##*/}: temperatures not ascending at point $n ($v after $prev)"
+		prev="$v"
+	done
+done
+
+# Table of a channel as read: "P1 P2 P3 P4 T1 T2 T3 T4".
+table_now() {
+	echo "$(pt "$1" 1) $(pt "$1" 2) $(pt "$1" 3) $(pt "$1" 4)" \
+		"$(ptt "$1" 1) $(ptt "$1" 2) $(ptt "$1" 3) $(ptt "$1" 4)"
+}
+
+# Profile of every channel when the daemon first took it: points 1 to 3
+# in "<state dir>/plat-pwmN.start", point 4 and the temperatures of points
+# 1 to 4 in ".table" (both kept across a respawn); with -1, from
+# FGTWRT_PLAT_START_pwmN or the table read. A firmware table found with no
+# profile kept is refused. ST_pwmN = "P1 P2 P3 P4 T1 T2 T3 T4".
+load_start() {
+	local pwm c f g s p1 p2 p3 p4 t1 t2 t3 t4 d t
+	[ "$ONCE" = 1 ] || mkdir -p "$SDIR" || die "cannot create $SDIR"
+	for pwm in $CHANNELS; do
+		c="$(chan "$pwm")"
+		f="$SDIR/plat-$c.start"
+		g="$SDIR/plat-$c.table"
+		s=
+		if [ "$ONCE" = 1 ]; then
+			eval "s=\"\${FGTWRT_PLAT_START_$c:-}\""
+		elif [ -r "$f" ]; then
+			read -r p1 p2 p3 < "$f"
+			p4=; t1=; t2=; t3=; t4=
+			[ -r "$g" ] && read -r p4 t1 t2 t3 t4 < "$g"
+			if [ -z "$t4" ]; then
+				# points 1 to 3 kept by an older daemon
+				set -- $(table_now "$pwm")
+				p4="$4"; t1="$5"; t2="$6"; t3="$7"; t4="$8"
+			fi
+			s="$p1 $p2 $p3 $p4 $t1 $t2 $t3 $t4"
+		fi
+		if [ -z "$s" ]; then
+			s="$(table_now "$pwm")"
+			eval "d=\"\$FD_$c\"; t=\"\$FT_$c\""
+			[ -z "$d" ] || [ "$s" != "$d $t" ] ||
+				die "${c}: firmware table found and no profile kept, not taken for a profile"
+		fi
+		set -- $s
+		[ $# = 8 ] || die "${c}: bad profile '$s'"
+		for v in "$@"; do is_uint "$v" || die "${c}: bad profile '$s'"; done
+		[ "$1" -le "$2" ] && [ "$2" -le "$3" ] && [ "$3" -le "$4" ] &&
+			[ "$5" -le "$6" ] && [ "$6" -le "$7" ] && [ "$7" -le "$8" ] ||
+			die "${c}: profile not ascending '$s'"
+		eval "ST_$c=\"\$s\""
+		[ "$ONCE" = 1 ] && continue
+		if [ ! -r "$f" ]; then
+			echo "$1 $2 $3" > "$f.new" && mv "$f.new" "$f" || die "cannot write $f"
+		fi
+		if [ ! -r "$g" ] || [ -z "$(cut -d ' ' -f 5 "$g" 2>/dev/null)" ]; then
+			echo "$4 $5 $6 $7 $8" > "$g.new" && mv "$g.new" "$g" || die "cannot write $g"
+		fi
+	done
+}
+load_start
+
+# TOP = lowest point 4 of the profile of all channels.
+TOP=255
+for pwm in $CHANNELS; do
+	eval "set -- \$ST_$(chan "$pwm")"
+	[ "$4" -ge "$TOP" ] || TOP="$4"
+done
+[ "$MIN" -le "$TOP" ] || die "lowest plateau $MIN above point 4 ($TOP)"
+
+# A duty cycle below the lowest plateau (a curve of the configuration
+# made for an older floor) is raised to it: a warning, not a stop.
+prev=-1
+prevp=0
+curve=
+for p in $CURVE; do
+	t="${p%%:*}"; d="${p#*:}"
+	is_uint "$t" && is_uint "$d" && [ "${#t}" -le 3 ] && [ "${#d}" -le 3 ] || die "bad curve point '$p'"
+	[ "$t" -gt "$prev" ] || die "curve temperatures not ascending at '$p'"
+	if [ "$d" -lt "$MIN" ]; then
+		log warning "curve duty cycle $d below the lowest plateau at '$p': raised to $MIN"
+		d="$MIN"
+	fi
+	[ "$d" -ge "$prevp" ] || die "curve duty cycles not ascending at '$p'"
+	[ "$d" -le "$TOP" ] || die "curve duty cycle above point 4 ($TOP) at '$p'"
+	prev="$t"; prevp="$d"; curve="$curve${curve:+ }$t:$d"
+done
+CURVE="$curve"
+
+# Words after the limit of a temperature: OPT = 1 for "optional", LIM = 1
+# for "limit"; anything else is refused.
+flags() {
+	local w
+	OPT=0
+	LIM=0
+	for w in "$@"; do
+		case "$w" in
+		optional) OPT=1 ;;
+		limit) LIM=1 ;;
+		*) return 1 ;;
+		esac
+	done
+	return 0
+}
+
+REQUIRED=0
+CURVED=0
+while read -r name input max opt; do
+	[ -n "$name" ] || continue
+	is_uint "$input" && is_uint "$max" && [ "${#max}" -le 3 ] ||
+		die "bad temperature '$name $input $max'"
+	# shellcheck disable=SC2086
+	flags $opt || die "bad temperature option '$opt'"
+	[ "$HYST" -lt "$max" ] || die "hysteresis not below the limit of $name"
+	[ "$LIM" = 1 ] || CURVED=1
+	case "$OPT" in
+	0)
+		REQUIRED=1
+		dir="$(fgtwrt_hwmon_dir "$name")" &&
+			v="$(cat "$dir/temp${input}_input" 2>/dev/null)" ||
+			die "required sensor $name not found"
+		# a negative reading is a sensor fault: unreadable
+		is_uint "$v" || die "required sensor $name unreadable"
+		;;
+	1)
+		fgtwrt_hwmon_dir "$name" > /dev/null ||
+			log notice "optional sensor $name absent, looked up again at every step"
+		;;
+	esac
+done <<EOF
+$TEMPS
+EOF
+[ "$REQUIRED" = 1 ] || die "no required temperature"
+[ "$CURVED" = 1 ] || die "no temperature for the curve (every one is a limit)"
+
+# Plateau of the curve at $1 millidegrees.
+curve_at() {
+	local p t d r="$MIN"
+	for p in $CURVE; do
+		t="${p%%:*}"; d="${p#*:}"
+		[ "$1" -ge $((t * 1000)) ] && r="$d"
+	done
+	echo "$r"
+}
+
+LOW="${FGTWRT_PLAT_LOW:-0}"
+HOT=
+WARM=0
+MAXT=0
+MAXS=
+
+# Reads every sensor: MAXT/MAXS = highest temperature of the sensors of
+# the curve and its sensor, HOT = why the alarm table is needed (empty
+# if none; every sensor, "limit" ones included), WARM = 1 if a sensor is
+# within HYST of its limit. A negative reading is unreadable.
+sensors() {
+	local name input max opt dir v f r
+	HOT=
+	WARM=0
+	MAXT=0
+	MAXS=
+	while read -r name input max opt; do
+		[ -n "$name" ] || continue
+		v=
+		dir="$(fgtwrt_hwmon_dir "$name")" &&
+			v="$(cat "$dir/temp${input}_input" 2>/dev/null)"
+		# shellcheck disable=SC2086
+		flags $opt
+		if ! is_uint "$v"; then
+			[ "$OPT" = 1 ] && continue
+			[ -n "$HOT" ] || HOT="$name unreadable"
+			continue
+		fi
+		if [ "$LIM" = 0 ] && [ "$v" -ge "$MAXT" ]; then
+			MAXT="$v"
+			MAXS="$name"
+		fi
+		[ "$v" -lt $((max * 1000)) ] || [ -n "$HOT" ] || HOT="$name at $((v / 1000)) C"
+		[ "$v" -lt $(((max - HYST) * 1000)) ] || WARM=1
+	done <<EOF
+$TEMPS
+EOF
+	r=0
+	for f in $FANS; do
+		v="$(cat "$f" 2>/dev/null)"
+		is_uint "$v" && [ "$v" -ge "$RPM" ] || r=1
+	done
+	if [ "$r" = 1 ]; then
+		LOW=$((LOW + 1))
+		[ "$LOW" -lt 2 ] || [ -n "$HOT" ] || HOT="fan below $RPM RPM"
+	else
+		LOW=0
+	fi
+}
+
+# Points 1 to 3 of channel $1 to the values $2 $3 $4: lowered from point 1
+# up, then raised from point 3 down; each write read back.
+set_points() {
+	local pwm="$1" i v cur a rc=0 p4 p5
+	shift
+	p4="$(pt "$pwm" 4)"
+	p5="$(pt "$pwm" 5)"
+	[ -n "$p4" ] && [ -n "$p5" ] && [ "$p4" -le "$p5" ] &&
+		[ "$1" -le "$2" ] && [ "$2" -le "$3" ] && [ "$3" -le "$p4" ] || {
+		log err "${pwm##*/}: points '$1 $2 $3' do not fit below point 4 (${p4:-?}), nothing written"
+		return 1
+	}
+	for i in 1 2 3; do
+		eval v=\${$i}
+		a="${pwm}_auto_point${i}_pwm"
+		cur="$(cat "$a" 2>/dev/null)"
+		is_uint "$cur" || { log err "cannot read ${a##*/}"; return 1; }
+		[ "$v" -lt "$cur" ] || continue
+		echo "$v" > "$a" 2>/dev/null && [ "$(cat "$a" 2>/dev/null)" = "$v" ] ||
+			{ log err "cannot write ${a##*/}=$v"; rc=1; }
+	done
+	for i in 3 2 1; do
+		eval v=\${$i}
+		a="${pwm}_auto_point${i}_pwm"
+		cur="$(cat "$a" 2>/dev/null)"
+		is_uint "$cur" || { log err "cannot read ${a##*/}"; return 1; }
+		[ "$v" -gt "$cur" ] || continue
+		echo "$v" > "$a" 2>/dev/null && [ "$(cat "$a" 2>/dev/null)" = "$v" ] ||
+			{ log err "cannot write ${a##*/}=$v"; rc=1; }
+	done
+	return $rc
+}
+
+# Current plateau: highest of points 1 to 3 of every channel; FLAT = 1
+# when every one of them already holds it.
+CUR=0
+FLAT=1
+plateau() {
+	local pwm n v first=
+	CUR=0
+	FLAT=1
+	for pwm in $CHANNELS; do
+		for n in 1 2 3; do
+			v="$(pt "$pwm" $n)"
+			is_uint "$v" || v=0
+			[ -z "$first" ] && first="$v"
+			[ "$v" = "$first" ] || FLAT=0
+			[ "$v" -le "$CUR" ] || CUR="$v"
+		done
+	done
+}
+
+status() {
+	[ "$ONCE" = 1 ] && return 0
+	echo "plateau=$1 temp=$((MAXT / 1000)) source=${MAXS:--} alarm=${HOT:-none}" \
+		> "$SDIR/plat.status.new" 2>/dev/null &&
+		mv "$SDIR/plat.status.new" "$SDIR/plat.status" 2>/dev/null
+}
+
+# Alarm table of a channel: "D1 D2 D3 D4" and "T1 T2 T3 T4". With the
+# firmware table: its temperatures, and its duty cycles each raised to
+# point 4 of the profile (TOP) at least, and to the point below; without:
+# points 1 to 3 at TOP, point 4 and the temperatures of the profile.
+alarm_of() {
+	local c="$1" d t v prev=0 out=
+	eval "d=\"\$FD_$c\"; t=\"\$FT_$c\""
+	if [ -z "$d" ]; then
+		eval "set -- \$ST_$c"
+		AD="$TOP $TOP $TOP $4"
+		AT="$5 $6 $7 $8"
+		return 0
+	fi
+	for v in $d; do
+		[ "$v" -ge "$TOP" ] || v="$TOP"
+		[ "$v" -ge "$prev" ] || v="$prev"
+		out="$out${out:+ }$v"
+		prev="$v"
+	done
+	AD="$out"
+	AT="$t"
+}
+
+# Alarm table on every channel (only the points that differ are written).
+alarm_table() {
+	local pwm c rc=0
+	for pwm in $CHANNELS; do
+		c="$(chan "$pwm")"
+		alarm_of "$c"
+		[ "$(table_now "$pwm")" = "$AD $AT" ] && continue
+		put_table "$pwm" "$AD" "$AT" || rc=1
+	done
+	return $rc
+}
+
+# Profile back on every channel after an alarm: point 4 and the
+# temperatures of the profile, points 1 to 3 at TOP (the curve lowers them
+# from there, with its hysteresis).
+profile_back() {
+	local pwm c rc=0
+	for pwm in $CHANNELS; do
+		c="$(chan "$pwm")"
+		eval "set -- \$ST_$c"
+		put_table "$pwm" "$TOP $TOP $TOP $4" "$5 $6 $7 $8" || rc=1
+	done
+	return $rc
+}
+
+# Still in an alarm: held in memory; at start, or with -1, a table that
+# is not that of the profile (points 1 to 3 aside) or FGTWRT_PLAT_ALARM=1.
+ALARMED=0
+[ "$ONCE" = 0 ] || [ "${FGTWRT_PLAT_ALARM:-0}" != 1 ] || ALARMED=1
+for pwm in $CHANNELS; do
+	eval "set -- \$ST_$(chan "$pwm")"
+	shift 3
+	n="$*"
+	set -- $(table_now "$pwm")
+	shift 3
+	[ "$*" = "$n" ] || ALARMED=1
+done
+
+step() {
+	local up down new pwm rc=0
+	sensors
+	plateau
+	if [ -n "$HOT" ]; then
+		[ "$ALARMED" = 1 ] || log warn "$HOT: alarm fan table"
+		ALARMED=1
+		alarm_table || log err "alarm fan table not set on every channel"
+		set -- $CHANNELS
+		status "$(pt "$1" 1)"
+		return 0
+	fi
+	if [ "$ALARMED" = 1 ]; then
+		if [ "$WARM" = 1 ] || [ "$LOW" != 0 ] || ! profile_back; then
+			alarm_table || log err "alarm fan table not set on every channel"
+			set -- $CHANNELS
+			status "$(pt "$1" 1)"
+			return 0
+		fi
+		log notice "temperatures back below the limits: profile fan table"
+		ALARMED=0
+		plateau
+	fi
+	up="$(curve_at "$MAXT")"
+	down="$(curve_at $((MAXT + HYST * 1000)))"
+	new="$CUR"
+	if [ "$up" -gt "$CUR" ]; then
+		new="$up"
+	elif [ "$down" -lt "$CUR" ]; then
+		new="$down"
+	fi
+	[ "$new" -ge "$MIN" ] || new="$MIN"
+	[ "$new" -le "$TOP" ] || new="$TOP"
+	if [ "$new" != "$CUR" ] || [ "$FLAT" = 0 ]; then
+		for pwm in $CHANNELS; do
+			set_points "$pwm" "$new" "$new" "$new" || rc=1
+		done
+		if [ "$rc" = 0 ]; then
+			log info "plateau $CUR -> $new ($((MAXT / 1000)) C, ${MAXS:-no sensor})"
+		else
+			log err "plateau $new not set on every channel"
+		fi
+	fi
+	status "$new"
+	return 0
+}
+
+put_back() {
+	local pwm c f rc=0
+	for pwm in $CHANNELS; do
+		c="$(chan "$pwm")"
+		f="$SDIR/plat-$c.start"
+		[ -r "$f" ] || continue
+		eval "set -- \$ST_$c"
+		if put_table "$pwm" "$1 $2 $3 $4" "$5 $6 $7 $8"; then
+			rm -f "$f" "$SDIR/plat-$c.table"
+			log info "${c}: points 1-4 put back ($1 $2 $3 $4, $5 $6 $7 $8)"
+		else
+			log err "${c}: cannot put points 1-4 back"
+			rc=1
+		fi
+	done
+	return $rc
+}
+
+if [ "$ONCE" = 1 ]; then
+	step
+	set -- $CHANNELS
+	echo "plateau=$(pt "$1" 1) low=$LOW alarm=${HOT:-none}"
+	exit 0
+fi
+
+SLEEPER=
+quit() {
+	[ -z "$SLEEPER" ] || kill "$SLEEPER" 2>/dev/null
+	put_back
+	rm -f "$SDIR/plat.status" "$SDIR/plat.pid"
+	exit 0
+}
+trap quit TERM INT HUP
+echo $$ > "$SDIR/plat.pid"
+log info "plateau of${CHANNELS}: curve '$CURVE', min $MIN, point 4 $TOP, hysteresis $HYST C, every $INTERVAL s, limits $(echo "$TEMPS" | awk 'NF { printf "%s%s>=%s%s%s", s, $1, $3, (/ optional/ ? "?" : ""), (/ limit/ ? "!" : ""); s = " " }')"
+while :; do
+	step
+	sleep "$INTERVAL" &
+	SLEEPER=$!
+	wait "$SLEEPER"
+	SLEEPER=
+done

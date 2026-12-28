@@ -1673,12 +1673,82 @@ static inline int fnp6x_ips_pol_why(int dir_ok, int is_out, int out_on, unsigned
 /*
  * An IPv4 header (<len> bytes from it) already encrypted by the software:
  * ESP (every fragment carries the protocol). Its leaving in that form is
- * no leak. ESP in UDP (NAT-T) is not told from a clear UDP flow: dropped
- * while outbound SAs are offloaded (fail-closed).
+ * no leak: fnp6x_xdo_offload_ok never admits an ESP frame (no flow key),
+ * so the clear of an offloaded SA is never ESP. ESP in UDP (NAT-T) is
+ * not told from a clear UDP flow by its header: see fnp6x_ips_natt_of.
  */
 static inline int fnp6x_ips_enc_of(const u8 *ip, unsigned int len)
 {
 	return len >= 20 && (ip[0] >> 4) == 4 && ip[9] == NP6X_IPS_ESP;
+}
+
+#define NP6X_IPS_UDP			17u
+#define NP6X_IPS_NATT_LEN		36u	/* IPv4 20, UDP 8, SPI 4, sequence number 4 */
+
+/*
+ * ESP in UDP (RFC 3948) the way the software output of an SA leaves:
+ * the 20-byte IPv4 header xfrm4 builds, no fragment, UDP, room for the
+ * SPI and the sequence number (a NAT keepalive is one byte), a non-zero
+ * SPI (zero is the non-ESP marker of IKE). Its shape only, never a proof:
+ * a clear UDP flow can look the same. Addresses, ports and SPI as read,
+ * network order. 0 when shaped so.
+ */
+struct fnp6x_ips_natt {
+	u32 sip, dip, spi;
+	u16 sport, dport;
+};
+
+static inline int fnp6x_ips_natt_of(const u8 *ip, unsigned int len, struct fnp6x_ips_natt *n)
+{
+	if (len < NP6X_IPS_NATT_LEN || ip[0] != 0x45 || (ip[6] & 0x3f) || ip[7] ||
+	    ip[9] != NP6X_IPS_UDP || (ip[24] << 8 | ip[25]) < NP6X_IPS_NATT_LEN - 20)
+		return -1;
+	memcpy(&n->spi, ip + 28, 4);
+	if (!n->spi)
+		return -1;
+	memcpy(&n->sip, ip + 12, 4);
+	memcpy(&n->dip, ip + 16, 4);
+	memcpy(&n->sport, ip + 20, 2);
+	memcpy(&n->dport, ip + 22, 2);
+	return 0;
+}
+
+/*
+ * The SA the SAD holds for the SPI and destination of such a frame, as
+ * fnp6x_ips_skb_natt reads it: valid, not offloaded at all (software
+ * output: no xso), not an inbound SA, IPv4, ESP in UDP, and its outer
+ * addresses and encapsulation ports. Same byte order as the frame.
+ */
+struct fnp6x_ips_natt_sa {
+	u32 sip, dip;
+	u16 sport, dport;
+	u8 valid, sw, out, inet, udp;
+};
+
+/*
+ * The proof that a marked frame is the ESP in UDP of a software SA: the
+ * SAD names, for its SPI and destination, a live software SA that sends
+ * ESP in UDP from that address and those ports to that destination.
+ */
+static inline int fnp6x_ips_natt_sw(const struct fnp6x_ips_natt *n, const struct fnp6x_ips_natt_sa *s)
+{
+	return s->valid && s->sw && s->out && s->inet && s->udp &&
+	       s->sip == n->sip && s->dip == n->dip &&
+	       s->sport == n->sport && s->dport == n->dport;
+}
+
+/*
+ * A marked frame (<xf>, outbound SAs offloaded) without a flow, <natt>
+ * what fnp6x_ips_skb_natt answers (-1 not shaped, 0 shaped but not
+ * proven, 1 proven): passed when proven, else dropped.
+ */
+enum { NP6X_IPS_NOF_PASS, NP6X_IPS_NOF_NATT, NP6X_IPS_NOF_DROP };
+
+static inline int fnp6x_ips_tx_noflow(int xf, int natt)
+{
+	if (!xf)
+		return NP6X_IPS_NOF_PASS;
+	return natt > 0 ? NP6X_IPS_NOF_NATT : NP6X_IPS_NOF_DROP;
 }
 
 enum { NP6X_IPS_TX_PASS, NP6X_IPS_TX_LOOKUP, NP6X_IPS_TX_BAD };
@@ -1689,8 +1759,9 @@ enum { NP6X_IPS_TX_PASS, NP6X_IPS_TX_LOOKUP, NP6X_IPS_TX_BAD };
  * offloaded SA only once an outbound SA was offloaded (<on>, sticky: frames
  * may still be queued after the last one is freed); <ofn> flows
  * known; <fk> 0 when the frame has a flow (fnp6x_ips_fk_of); <enc> already
- * encrypted (fnp6x_ips_enc_of). dropped every marked frame without a
- * flow, the ESP of a software SA included.
+ * encrypted (fnp6x_ips_enc_of). A marked frame with a flow key is looked
+ * up; without a flow, only the ESP in UDP of a software SA passes
+ * (fnp6x_ips_tx_noflow).
  */
 static inline int fnp6x_ips_tx_pre(int xf, unsigned int on, unsigned int ofn, int fk, int enc)
 {
@@ -2264,6 +2335,135 @@ static inline int fnp6x_xs_covered(const struct fnp6x_xs_ent *e, unsigned int n,
 			for (i = 0; i < n; i++)
 				if (e[i].cover && !(noxi && e[i].ifid) && fnp6x_xs_match(&e[i], &f))
 					return 1;
+		}
+	}
+	return 0;
+}
+
+
+/*
+ * (xs_fast) the selector of a policy just added, updated or deleted, as
+ * the stack matches it (xfrm_selector_match), IPv4 (word 0) or IPv6.
+ * Before that event a flow had the verdict of the policies then; the
+ * event changes it only for a flow one of whose lookups this selector
+ * matches (any other lookup finds the same policy as before): those are
+ * taken back at once, before the full walk that checks every flow again.
+ */
+struct fnp6x_xq_sel {
+	__be32 sa[4], da[4];
+	__be16 sp, spm, dp, dpm;
+	u8 plen_s, plen_d, proto, family;
+};
+
+/* a direction of a flow: its tuple, addresses as above */
+struct fnp6x_xq_flow {
+	__be32 sa[4], da[4];
+	__be16 sp, dp;
+};
+
+#define NP6X_XQ_MAX		64	/* selectors queued for the next fast pass */
+
+/*
+ * <s> from a policy of <family> whose selector has family <sfamily>,
+ * addresses <sa>, <da> (4 words, IPv4 in word 0), prefixes, ports, <proto>
+ * and <ifindex>. False when not modelled (another family, a prefix past
+ * the family, an interface): the full walk only.
+ */
+static inline bool fnp6x_xq_set(struct fnp6x_xq_sel *s, unsigned int family, unsigned int sfamily,
+				const __be32 *sa, const __be32 *da, unsigned int plen_s,
+				unsigned int plen_d, __be16 sp, __be16 spm, __be16 dp, __be16 dpm,
+				unsigned int proto, int ifindex)
+{
+	unsigned int max = family == AF_INET ? 32 : family == AF_INET6 ? 128 : 0, i;
+
+	if (!max || (sfamily != family && sfamily != AF_UNSPEC) || plen_s > max ||
+	    plen_d > max || proto > 255 || ifindex)
+		return false;
+	for (i = 0; i < 4; i++) {
+		s->sa[i] = family == AF_INET6 || !i ? sa[i] : 0;
+		s->da[i] = family == AF_INET6 || !i ? da[i] : 0;
+	}
+	s->plen_s = plen_s;
+	s->plen_d = plen_d;
+	s->sp = sp;
+	s->spm = spm;
+	s->dp = dp;
+	s->dpm = dpm;
+	s->proto = proto;
+	s->family = family;
+	return true;
+}
+
+/* addr_match: the first <plen> bits of <a> and <s> equal (0: any) */
+static inline int fnp6x_xq_pfx(const __be32 *a, const __be32 *s, unsigned int plen)
+{
+	unsigned int i;
+
+	for (i = 0; plen >= 32; i++, plen -= 32)
+		if (a[i] != s[i])
+			return 0;
+	return !plen || !((a[i] ^ s[i]) & htonl(~0U << (32 - plen)));
+}
+
+/*
+ * <m>: <s> with its source and destination swapped, ports with them. It
+ * matches the flows <s> matches: fnp6x_xq_hit tries both directions of a
+ * flow, and the form (k) of one direction with source and destination
+ * swapped is a form of the other direction (k with its two bits swapped
+ * and inverted)
+ */
+static inline void fnp6x_xq_mirror(struct fnp6x_xq_sel *m, const struct fnp6x_xq_sel *s)
+{
+	*m = *s;
+	memcpy(m->sa, s->da, sizeof(m->sa));
+	memcpy(m->da, s->sa, sizeof(m->da));
+	m->plen_s = s->plen_d;
+	m->plen_d = s->plen_s;
+	m->sp = s->dp;
+	m->spm = s->dpm;
+	m->dp = s->sp;
+	m->dpm = s->spm;
+}
+
+/* true when <s> or its mirror is one of the <n> selectors of <q> (queued, not walked yet) */
+static inline bool fnp6x_xq_dup(const struct fnp6x_xq_sel *q, unsigned int n,
+				const struct fnp6x_xq_sel *s)
+{
+	struct fnp6x_xq_sel m;
+	unsigned int i;
+
+	fnp6x_xq_mirror(&m, s);
+	for (i = 0; i < n; i++)
+		if (!memcmp(&q[i], s, sizeof(*s)) || !memcmp(&q[i], &m, sizeof(m)))
+			return true;
+	return false;
+}
+
+/*
+ * true when <s> matches a lookup of the flow of tuples <t>[2] (family
+ * already equal), protocol <proto>: each direction in the four forms of
+ * fnp6x_xs_covered (source and destination before or after NAT), ports
+ * looked at for TCP and UDP only (another protocol: any port), the
+ * interface never (fnp6x_xq_set). A superset of the stack's lookups.
+ */
+static inline int fnp6x_xq_hit(const struct fnp6x_xq_sel *s, const struct fnp6x_xq_flow *t,
+			       unsigned int proto)
+{
+	int ports = proto == IPPROTO_TCP || proto == IPPROTO_UDP;
+	unsigned int d, k;
+
+	if (s->proto && s->proto != proto)
+		return 0;
+	for (d = 0; d < 2; d++) {
+		const struct fnp6x_xq_flow *a = &t[d], *b = &t[!d];
+
+		for (k = 0; k < 4; k++) {
+			const __be32 *sa = k & 1 ? b->da : a->sa, *da = k & 2 ? b->sa : a->da;
+			__be16 sp = k & 1 ? b->dp : a->sp, dp = k & 2 ? b->sp : a->dp;
+
+			if (fnp6x_xq_pfx(da, s->da, s->plen_d) && fnp6x_xq_pfx(sa, s->sa, s->plen_s) &&
+			    (!ports || (!((dp ^ s->dp) & s->dpm) && !((sp ^ s->sp) & s->spm))))
+				return 1;
 		}
 	}
 	return 0;

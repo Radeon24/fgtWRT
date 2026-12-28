@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Adds the sections of /etc/config/fgtwrt for the features of this board.
-# Nothing that already exists is changed. The interface of the USB
+# Nothing that already exists is changed, but for one move of the fan
+# profile (below). The interface of the USB
 # management port is created by the service, in the "network" mode only
 # (/etc/init.d/fgtwrt).
 
@@ -12,7 +13,24 @@ caps="$(fgtwrt_caps_file)" || exit 0
 if [ -n "$(jsonfilter -i "$caps" -e '@.fan.hwmon')" ] &&
    [ -z "$(uci -q get fgtwrt.fan)" ]; then
 	uci set fgtwrt.fan=fan
-	uci set fgtwrt.fan.profile=default
+	profile="$(jsonfilter -i "$caps" -e '@.fan.default_profile')"
+	uci set fgtwrt.fan.profile="${profile:-default}"
+fi
+
+# A board whose default fan profile changed gives "default_profile_rev":
+# a configuration still on the "default" profile moves to the profile of
+# the board, once per revision (option default_rev of the section "fan",
+# also set when nothing moves): "default" chosen again afterwards stays.
+# Other profiles are left alone.
+rev="$(jsonfilter -i "$caps" -e '@.fan.default_profile_rev')"
+if [ -n "$rev" ] && [ -n "$(uci -q get fgtwrt.fan)" ] &&
+   [ "$(uci -q get fgtwrt.fan.default_rev)" != "$rev" ]; then
+	profile="$(jsonfilter -i "$caps" -e '@.fan.default_profile')"
+	if [ -n "$profile" ] && [ "$(uci -q get fgtwrt.fan.profile)" = default ]; then
+		uci set fgtwrt.fan.profile="$profile"
+		logger -t fgtwrt "fan: profile default replaced by $profile, the new default of this board"
+	fi
+	uci set fgtwrt.fan.default_rev="$rev"
 fi
 
 # Software calibration of the CPU sensor (per board, set from the command

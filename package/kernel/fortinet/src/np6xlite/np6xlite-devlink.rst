@@ -98,3 +98,15 @@ drop entry the stock firmware shows as its HPE drop count (DCE2, index 150), eac
 cleared by the hardware when read and summed by the driver (debugfs
 ``np6xlite/hpe`` shows both). The counters of policers 1 to 12 stay at 0
 (no counter per type).
+
+Related module parameter
+========================
+
+``wq_excl_rx0`` (a module parameter, not a devlink one; default Y) keeps
+the unbound workqueues off the CPU of host receive queue 0 once that queue
+is pinned (``rx_map``), at probe and at each write. It sets/replaces the
+isolated mask of unbound workqueues as a whole
+(``/sys/devices/virtual/workqueue/cpumask_isolated``): it does not add to
+a mask set up elsewhere, and N leaves no CPU isolated. Do not set up an
+isolated cpuset partition in parallel: the last write wins. OpenWrt builds
+no cpuset partition by default.

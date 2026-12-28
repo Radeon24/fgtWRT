@@ -83,6 +83,33 @@
 #   -A           apply the table when the other sensor alone is below T1
 #                (tests of the application rule)
 #
+# Points strategy: fgtwrt-fan -p PWM [-P "N:P ..."] [-E "N:T ..."] [-m MIN] [-s FILE]
+#   -P POINTS    duty cycles (0-255) of points N (1-4) of the table that the
+#                chip follows by itself (pwmN_auto_pointN_pwm); the
+#                temperatures of the table (unless -E), the mode
+#                (pwmN_enable) and the duty cycle (pwmN) are left alone.
+#   -E TEMPS     temperatures (degrees C, at most 100) of points N (1-4)
+#                of the same table (pwmN_auto_pointN_temp), ascending up to
+#                point 5 (never written), same order rule; the values found
+#                before the first run are kept in "<state file>.temps" and
+#                put back by -R. With the points not
+#                given, the table must stay ascending up to point 5; no duty
+#                cycle below MIN (-m). Points are lowered from point 1 up,
+#                then raised from point 4 down, so that the table stays
+#                ascending after every write; each write is read back.
+# applies the points once and exits. The duty cycles found before the first
+# run are kept in "<state file>.points"; -R puts them back (same order
+# rule), removes that file, then goes on as usual.
+#   -D VALUES    with this strategy, the firmware table of the board:
+#                "pwmN_auto_pointK_pwm V" and "pwmN_auto_pointK_temp V"
+#                (millidegrees) entries, K 1-4, and no pwmN_enable entry
+#                (the mode is never written); the entries of other channels
+#                are ignored. -P and -E then keep these values in the state
+#                files instead of the ones read, and -R puts them back on
+#                top of the state files (same order rule), so that a table
+#                that survived a warm reboot is not taken for the firmware
+#                one.
+#
 # Guard: fgtwrt-fan -p PWM -W -t BOARD_TEMP [-f FAN] -g GUARD [-r RPM]
 #                   [-H HYST] [-i SECONDS] -S POINTS
 #   while the table runs on another sensor than the board one, the board
@@ -131,6 +158,9 @@ PWM1_FLOOR=16
 REREAD=2
 QREAD=
 QTRUE=
+DUTY=
+ETEMP=
+PKIND=pwm
 
 log() {
 	local level="$1"; shift
@@ -153,7 +183,7 @@ is_uint() {
 	return 0
 }
 
-while getopts "p:t:f:c:m:C:H:i:s:1Ra:T:O:FD:S:X:K:B:AWg:r:q:Q:" opt; do
+while getopts "p:t:f:c:m:C:H:i:s:1Ra:T:O:FD:S:X:K:B:AWg:r:q:Q:P:E:" opt; do
 	case "$opt" in
 	p) PWM="$OPTARG" ;;
 	t) TEMPS="$TEMPS $OPTARG" ;;
@@ -181,6 +211,8 @@ while getopts "p:t:f:c:m:C:H:i:s:1Ra:T:O:FD:S:X:K:B:AWg:r:q:Q:" opt; do
 	r) RPMMIN="$OPTARG" ;;
 	q) QREAD="$OPTARG" ;;
 	Q) QTRUE="$OPTARG" ;;
+	P) DUTY="$OPTARG" ;;
+	E) ETEMP="$OPTARG" ;;
 	*) die "usage: see the header of $0" ;;
 	esac
 done
@@ -221,6 +253,8 @@ norm_points() {
 }
 [ -z "$POINTS" ] || POINTS="$(norm_points "$POINTS")"
 [ -z "$CURVE" ] || CURVE="$(norm_points "$CURVE")"
+[ -z "$DUTY" ] || DUTY="$(norm_points "$DUTY")"
+[ -z "$ETEMP" ] || ETEMP="$(norm_points "$ETEMP")"
 
 # Decimal "[+-]I[.F]" (at most three decimals) times 1000.
 fixed_milli() {
@@ -286,6 +320,37 @@ fi
 [ -n "$PWM" ] || die "no PWM channel (-p)"
 ENABLE="${PWM}_enable"
 [ -n "$STATE" ] || STATE="/var/run/fgtwrt/fan-${PWM##*/}.orig"
+
+# Firmware table of the points strategy (-D without pwmN_enable): FDUTY
+# and FTEMP, "K:V ..." for points 1 to 4 of this channel (degrees C for
+# the temperatures). FPTS = 1: -D is not used as the firmware values of
+# the other strategies.
+FDUTY=
+FTEMP=
+FPTS=0
+if [ -n "$FACTORY" ] &&
+   ! echo "$FACTORY" | tr ',' '\n' | sed 's/^ *//' | grep -q "^${ENABLE##*/} "; then
+	FPTS=1
+	while read -r a v; do
+		case "$a" in
+		"${PWM##*/}"_auto_point[1-4]_pwm)
+			k="${a#"${PWM##*/}"_auto_point}"; k="${k%_pwm}"
+			is_uint "$v" && [ "${#v}" -le 3 ] && [ "$v" -le 255 ] ||
+				die "bad firmware value '$a $v'"
+			FDUTY="${FDUTY:+$FDUTY }$k:$(strip0 "$v")"
+			;;
+		"${PWM##*/}"_auto_point[1-4]_temp)
+			k="${a#"${PWM##*/}"_auto_point}"; k="${k%_temp}"
+			is_uint "$v" && [ "${#v}" -le 6 ] && [ "$(strip0 "$v")" -le 100000 ] &&
+				[ $(( $(strip0 "$v") % 1000 )) = 0 ] ||
+				die "bad firmware value '$a $v'"
+			FTEMP="${FTEMP:+$FTEMP }$k:$(( $(strip0 "$v") / 1000 ))"
+			;;
+		esac
+	done <<EOF
+$(echo "$FACTORY" | tr ',' '\n')
+EOF
+fi
 
 [ "$CRIT" = off ] || is_uint "$CRIT" || die "not an unsigned integer: '$CRIT'"
 for v in "$MIN" "$HYST" "$INTERVAL"; do
@@ -665,8 +730,177 @@ if [ "$WATCH" = 1 ]; then
 	done
 fi
 
+# Duty cycle given for point $2 in the list $1, nothing if none.
+pt_get() {
+	local pt
+	for pt in $1; do
+		[ "${pt%%:*}" = "$2" ] && { echo "${pt#*:}"; return 0; }
+	done
+	return 0
+}
+
+# points_write down|up "N:P ...": the points to lower, from point 1 up, or
+# the points to raise, from point 4 down; each write read back. PKIND =
+# pwm (duty cycles) or temp (degrees C given, millidegrees in sysfs).
+points_write() {
+	local dir="$1" i v cur a rc=0 order=1234
+	[ "$dir" = down ] || order=4321
+	for i in $(echo "$order" | sed 's/./& /g'); do
+		v="$(pt_get "$2" "$i")"
+		[ -n "$v" ] || continue
+		[ "$PKIND" = pwm ] || v=$((v * 1000))
+		a="${PWM}_auto_point${i}_$PKIND"
+		cur="$(cat "$a" 2>/dev/null)"
+		is_uint "$cur" || { log err "cannot read ${a##*/}"; return 1; }
+		[ "$v" = "$cur" ] && continue
+		if [ "$dir" = down ]; then [ "$v" -lt "$cur" ] || continue
+		else [ "$v" -gt "$cur" ] || continue; fi
+		echo "$v" > "$a" 2>/dev/null && [ "$(cat "$a" 2>/dev/null)" = "$v" ] ||
+			{ log err "cannot write ${a##*/}=$v"; rc=1; }
+	done
+	return $rc
+}
+
+# Two passes of points_write: downward moves first, then upward ones.
+points_apply() {
+	points_write down "$1" && points_write up "$1"
+}
+
+PSTATE="$STATE.points"
+TSTATE="$STATE.temps"
+
+if [ "$RESTORE_ONLY" = 1 ] && [ -r "$PSTATE" ]; then
+	saved="$(norm_points "$(tr '\n' ' ' < "$PSTATE")")"
+	if points_apply "$saved"; then
+		log info "${PWM##*/}: table points put back ($saved)"
+		rm -f "$PSTATE"
+	else
+		log err "${PWM##*/}: cannot put the table points back ($saved)"
+	fi
+fi
+if [ "$RESTORE_ONLY" = 1 ] && [ -r "$TSTATE" ]; then
+	saved="$(norm_points "$(tr '\n' ' ' < "$TSTATE")")"
+	PKIND=temp
+	if points_apply "$saved"; then
+		log info "${PWM##*/}: table temperatures put back ($saved)"
+		rm -f "$TSTATE"
+	else
+		log err "${PWM##*/}: cannot put the table temperatures back ($saved)"
+	fi
+	PKIND=pwm
+fi
+# Firmware table of the points strategy, on top of the state files: the
+# duty cycles first (raised before the temperatures move), then the
+# temperatures.
+if [ "$RESTORE_ONLY" = 1 ] && [ -n "$FDUTY" ]; then
+	if points_apply "$FDUTY"; then
+		log info "${PWM##*/}: firmware table points put back ($FDUTY)"
+	else
+		log err "${PWM##*/}: cannot put the firmware table points back ($FDUTY)"
+	fi
+fi
+if [ "$RESTORE_ONLY" = 1 ] && [ -n "$FTEMP" ]; then
+	PKIND=temp
+	if points_apply "$FTEMP"; then
+		log info "${PWM##*/}: firmware table temperatures put back ($FTEMP)"
+	else
+		log err "${PWM##*/}: cannot put the firmware table temperatures back ($FTEMP)"
+	fi
+	PKIND=pwm
+fi
+
+# Temperatures of points 1-4 (-E), before the duty cycles: validated on the
+# whole table (points 1-5 ascending), saved once, written in the same order
+# rule; any failure puts back what was saved.
+if [ -n "$ETEMP" ] && [ "$RESTORE_ONLY" = 0 ]; then
+	seen=
+	for pt in $ETEMP; do
+		n="${pt%%:*}"; t="${pt#*:}"
+		is_uint "$n" && is_uint "$t" && [ "$n" -ge 1 ] && [ "$n" -le 4 ] ||
+			die "bad temperature point '$pt'"
+		case " $seen " in *" $n "*) die "temperature point $n given twice" ;; esac
+		seen="$seen $n"
+		[ "$t" -le 100 ] || die "temperature above 100 C at '$pt'"
+	done
+	prev=0
+	for n in 1 2 3 4 5; do
+		v="$(pt_get "$ETEMP" "$n")"
+		if [ -z "$v" ]; then
+			v="$(cat "${PWM}_auto_point${n}_temp" 2>/dev/null)"
+			is_uint "$v" || die "cannot read ${PWM##*/}_auto_point${n}_temp"
+			v=$((v / 1000))
+		fi
+		[ "$v" -ge "$prev" ] || die "temperatures not ascending at point $n ($v after $prev)"
+		prev="$v"
+	done
+	if [ ! -r "$TSTATE" ]; then
+		mkdir -p "${TSTATE%/*}" && : > "$TSTATE.new" ||
+			die "cannot write the state file $TSTATE"
+		for pt in $ETEMP; do
+			n="${pt%%:*}"
+			v="$(pt_get "$FTEMP" "$n")"
+			[ -n "$v" ] || v="$(( $(cat "${PWM}_auto_point${n}_temp") / 1000 ))"
+			echo "$n:$v" >> "$TSTATE.new"
+		done
+		mv "$TSTATE.new" "$TSTATE" || die "cannot write the state file $TSTATE"
+	fi
+	PKIND=temp
+	if points_apply "$ETEMP"; then
+		log info "${PWM##*/}: table temperatures set ($ETEMP)"
+		PKIND=pwm
+	else
+		log err "${PWM##*/}: table temperatures not all set ($ETEMP), putting them back"
+		points_apply "$(norm_points "$(tr '\n' ' ' < "$TSTATE")")" && rm -f "$TSTATE"
+		exit 2
+	fi
+	[ -n "$DUTY" ] || exit 0
+fi
+
+if [ -n "$DUTY" ] && [ "$RESTORE_ONLY" = 0 ]; then
+	seen=
+	for pt in $DUTY; do
+		n="${pt%%:*}"; p="${pt#*:}"
+		is_uint "$n" && is_uint "$p" && [ "$n" -ge 1 ] && [ "$n" -le 4 ] ||
+			die "bad point '$pt'"
+		case " $seen " in *" $n "*) die "point $n given twice" ;; esac
+		seen="$seen $n"
+		[ "$p" -le 255 ] || die "PWM above 255 at '$pt'"
+		[ "$p" -ge "$MIN" ] || die "PWM below $MIN at '$pt'"
+	done
+	prev=0
+	for n in 1 2 3 4 5; do
+		v="$(pt_get "$DUTY" "$n")"
+		[ -n "$v" ] || v="$(cat "${PWM}_auto_point${n}_pwm" 2>/dev/null)"
+		is_uint "$v" || die "cannot read ${PWM##*/}_auto_point${n}_pwm"
+		[ "$v" -ge "$prev" ] || die "table not ascending at point $n ($v after $prev)"
+		prev="$v"
+	done
+	if [ ! -r "$PSTATE" ]; then
+		mkdir -p "${PSTATE%/*}" && : > "$PSTATE.new" ||
+			die "cannot write the state file $PSTATE"
+		for pt in $DUTY; do
+			n="${pt%%:*}"
+			v="$(pt_get "$FDUTY" "$n")"
+			[ -n "$v" ] || v="$(cat "${PWM}_auto_point${n}_pwm")"
+			echo "$n:$v" >> "$PSTATE.new"
+		done
+		mv "$PSTATE.new" "$PSTATE" || die "cannot write the state file $PSTATE"
+	fi
+	if points_apply "$DUTY"; then
+		log info "${PWM##*/}: table points set ($DUTY)"
+		exit 0
+	fi
+	log err "${PWM##*/}: table points not all set ($DUTY), putting them back"
+	points_apply "$(norm_points "$(tr '\n' ' ' < "$PSTATE")")" && rm -f "$PSTATE"
+	if [ -r "$TSTATE" ]; then
+		PKIND=temp
+		points_apply "$(norm_points "$(tr '\n' ' ' < "$TSTATE")")" && rm -f "$TSTATE"
+	fi
+	exit 2
+fi
+
 if [ "$RESTORE_ONLY" = 1 ]; then
-	[ -r "$STATE" ] || [ -n "$FACTORY" ] || exit 0
+	[ -r "$STATE" ] || { [ -n "$FACTORY" ] && [ "$FPTS" = 0 ]; } || exit 0
 	load_state
 	restore
 	exit 0
@@ -781,9 +1015,7 @@ read_temp() {
 	local src v max=
 	for src in $TEMPS; do
 		v="$(cat "$src" 2>/dev/null)"
-		case "$v" in
-		-*) v=0 ;;
-		esac
+		# A negative reading is a sensor fault: unreadable.
 		is_uint "$v" || return 1
 		[ -z "$max" ] || [ "$v" -gt "$max" ] && max="$v"
 	done

@@ -102,3 +102,35 @@ define KernelPackage/pcie-fsoc4/description
 endef
 
 $(eval $(call KernelPackage,pcie-fsoc4))
+
+define KernelPackage/bcm5334x-dsa
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=Broadcom BCM5334x switch behind the FortiSOC4 PCIe root port
+  DEPENDS:=@TARGET_fortisoc_fsoc4 +kmod-dsa +kmod-of-mdio +kmod-pcie-fsoc4 \
+	+kmod-hwmon-core
+  KCONFIG:=CONFIG_NET_DSA_BCM5334X CONFIG_NET_DSA_TAG_BCM5334X_8021Q
+  FILES:= \
+	$(LINUX_DIR)/drivers/net/ethernet/broadcom/bcm5334x-dsa.ko \
+	$(LINUX_DIR)/net/dsa/tag_bcm5334x_8021q.ko
+  # Loaded at boot with readonly=0: the switch is set up and its DSA
+  # ports created from the device tree (they wait for the conduit, the
+  # 10G port of the NP), with its tag driver (a dependency of the
+  # switch driver, loaded before it). A failed set-up leaves the
+  # switch in reset, the NP ports and the fans untouched.
+  AUTOLOAD:=$(call AutoLoad,32,tag_bcm5334x_8021q bcm5334x-dsa)
+  MODPARAMS.bcm5334x-dsa:=readonly=0
+endef
+
+define KernelPackage/bcm5334x-dsa/description
+ Broadcom BCM5334x (Hurricane 2) switch on the PCIe bus of a FortiGate
+ and its tag_8021q protocol. Loaded at boot with readonly=0: on the
+ BCM53346 of the FortiGate 100F, full set-up, one DSA port per GE port
+ with an internal PHY (port1-port12, wan1, wan2, ha1, ha2) and per SFP+
+ cage (x1, x2; port13-port20 not driven yet), the 10G port of the NP
+ (uplink) as conduit, the temperature of the switch as a hwmon
+ device (temp1). Reloaded with readonly=1: memory decoding on, revision
+ checked, tables read over the S-Channel in debugfs (bcm5334x-ro/),
+ nothing set up.
+endef
+
+$(eval $(call KernelPackage,bcm5334x-dsa))

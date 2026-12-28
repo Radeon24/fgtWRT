@@ -1,0 +1,61 @@
+{
+	"id": "fg100f",
+	"name": "FortiGate 100F",
+	"fan": {
+		"hwmon": "nct7802",
+		"pwm": 1,
+		"pwms": [ 1, 2 ],
+		"fan": 1,
+		"strategy": "points",
+		"min_pwm": 24,
+		"factory": "pwm1_auto_point1_temp 30000,pwm1_auto_point2_temp 37000,pwm1_auto_point3_temp 45000,pwm1_auto_point4_temp 55000,pwm1_auto_point1_pwm 51,pwm1_auto_point2_pwm 64,pwm1_auto_point3_pwm 128,pwm1_auto_point4_pwm 204,pwm2_auto_point1_temp 30000,pwm2_auto_point2_temp 37000,pwm2_auto_point3_temp 45000,pwm2_auto_point4_temp 55000,pwm2_auto_point1_pwm 51,pwm2_auto_point2_pwm 64,pwm2_auto_point3_pwm 128,pwm2_auto_point4_pwm 204",
+		"default_profile": "dyn",
+		"default_profile_rev": 1,
+		"profiles": {
+			"quiet": {
+				"duty": "1:24 2:24 3:32 4:48"
+			},
+			"dyn": {
+				"duty": "1:40 2:40 3:40 4:80",
+				"temps": "2:40 3:52 4:53",
+				"plat": {
+					"min": 40,
+					"curve": "0:40 57:48 58:64 59:80",
+					"temps": [
+						{ "hwmon": "nct7802", "input": 1, "max": 55 },
+						{ "hwmon": "fsoc4_thermal", "input": 1, "max": 60 },
+						{ "hwmon": "bcm5334x", "input": 1, "max": 85, "optional": true, "limit": true }
+					],
+					"fans": [ 1, 2 ],
+					"rpm": 1000,
+					"hysteresis": 3,
+					"interval": 5
+				}
+			}
+		},
+		"guard": {
+			"temps": [
+				{ "hwmon": "nct7802", "input": 1, "max": 55 },
+				{ "hwmon": "fsoc4_thermal", "input": 1, "max": 60 },
+				{ "hwmon": "bcm5334x", "input": 1, "max": 85, "optional": true }
+			],
+			"fans": [ 1, 2 ],
+			"rpm": 1000,
+			"hysteresis": 5,
+			"interval": 10
+		},
+		"experimental": true
+	},
+	"usb": {
+		"host": true,
+		"gadget": null
+	},
+	"np": {
+		"module": "fortinet_np6xlite",
+		"params": [ "lf_mode", "ft_mtu_max", "host_guard_flows", "lag", "ipsec_out_offload", "mcast_offload" ]
+	},
+	"leds": [],
+	"leds_missing": [],
+	"button": null,
+	"watchdog": "fsoc3-wdt"
+}

@@ -438,6 +438,7 @@ static const struct fnp6x_gpio_view_reg {
 #define NP6X_GPIO_OK_H25		BIT(1)	/* phy_reset_h25: line 25 high bank, pulse */
 #define NP6X_GPIO_OK_G6			BIT(2)	/* phy_reset_g6: line 6 low bank, dir out, out 1 */
 #define NP6X_GPIO_OK_80F		BIT(3)	/* 80F: lines 13-15 low (pulse), 6-7 high (dir out, out 0) */
+#define NP6X_GPIO_OK_100F		BIT(4)	/* 100F: lines 15, 7, 11 low (pulse), 25, 24, 14 high (dir out, out 1) */
 
 /*
  * PHY reset of the 80F (vendor firmware board set-up):
@@ -451,6 +452,17 @@ static const struct fnp6x_gpio_view_reg {
 #define NP6X_80F_HI_LOW			(BIT(6) | BIT(7))
 #define NP6X_80F_SYSC_30		0x070003f0
 #define NP6X_80F_SYSC_00		0x0000000c
+
+/*
+ * PHY reset of the 100F (board set-up of FortiOS for the 100F): lines
+ * 15, 7 and 11 of the low bank dir out, low, a delay, high, a delay (the
+ * three together, the two BCM50220 of dmz and mgmt), then lines 25, 24 and
+ * 14 of the high bank dir out and high (never driven low by the stock
+ * set-up). Neither the pin mux nor the system controller is written: their
+ * stock values on this board are not known.
+ */
+#define NP6X_100F_RESET_LO		(BIT(15) | BIT(7) | BIT(11))
+#define NP6X_100F_HI_HIGH		(BIT(25) | BIT(24) | BIT(14))
 
 /* board ports (fnp6x_board), the most of a board (80F) */
 #define NP6X_NR_BOARD_PORTS_MAX		10
@@ -489,6 +501,11 @@ static inline int fnp6x_gpio_rb_ok(int lo, unsigned int line, u32 out_rb, u32 ou
 #define NP6X_TXD2_HOST_INIT		(FIELD_PREP(GENMASK(19, 18), 2) | GENMASK(31, 28))
 /* two more control fields the stock firmware sets on every host frame (txd_stock) */
 #define NP6X_TXD2_STOCK			(BIT(22) | FIELD_PREP(GENMASK(26, 24), 1))
+/* the same fields by name: spo_qwait (bit 86), prio (90:88), prio_renew (bit 91) */
+#define NP6X_TXD2_QWAIT			BIT(22)
+#define NP6X_TXD2_PRIO			GENMASK(26, 24)
+#define NP6X_TXD2_PRIO_RENEW		BIT(27)
+#define NP6X_TXD2_PRIO_MAX		7u
 #define NP6X_WB_DONE			BIT(31)
 #define NP6X_WB_EOP			BIT(30)
 #define NP6X_WB_MSG			BIT(0)
@@ -584,6 +601,18 @@ static inline int fnp6x_rxlen_wr_allowed(const struct fnp6x_layout *l, u32 off, 
 #define NP6X_LIF_HOST			1	/* the boot loader's host queue LIF */
 #define NP6X_LIF_PMDEF			254u	/* itp pmdef: a frame not found in port_map, any port */
 #define NP6X_MAX_LIF			32
+
+/*
+ * LIF of board port idx: the boot loader's port LIF for the first port
+ * (and for it only), never the host queue LIF, below NP6X_MAX_LIF. A port
+ * on NP6X_LIF_HOST gets no LIF tables and its frames go back to the host.
+ */
+static inline bool fnp6x_board_lif_ok(unsigned int idx, unsigned int lif)
+{
+	if (lif == NP6X_LIF_HOST || lif >= NP6X_MAX_LIF)
+		return false;
+	return (lif == NP6X_LIF_LOADER) == (idx == 0);
+}
 
 /* ------------------------------------------------------ pure helpers */
 
@@ -780,6 +809,593 @@ static inline int fnp6x_pdq_wr_allowed(const struct fnp6x_layout *l, u32 off, u3
 #define NP6X_SDS_RSTLN_ON		0xf
 
 /*
+ * XAUI words of a board with a link to an external switch (sw_mac), read
+ * only: the SERDES lanes 0-3 (eth_ctrl, eth_sts, pwr_ctrl, pwr_sts), the
+ * common words 0x16a40-0x16a58, the SERDES top and its lane resets, the
+ * USXGMII area 0x16000-0x167ff (words 0x30, 0x60, 0x68 of each 0x80
+ * step), the MAC block of the link, the transmit control and receive tag
+ * of MAC ports 0-17, the PCS interrupt mask, the egress tag control, the
+ * physical trunk words 0x6900 + 8 * n (n = 0..31: ptr2lnk mask words
+ * 0x6900-0x6978, ctrl words 0x6980-0x69f8), then the words 0x40, 0x50,
+ * 0x38, 0x20, 0x28 (rx_ctrl, rx_max_len, que_ctrl, bctrl, bctrlx) of MAC
+ * ports 2-9 and the host queue credit thresholds 0x16ff0/0x16ff8.
+ */
+/* eth_sts of the SERDES of group <g> (index 1 and 5 of the snapshot) */
+#define NP6X_XAUI_ETH_STS(g)	(0x16a08u + 0x80u * (g))
+#define NP6X_XAUI_LT_STS(g)	(0x16a28u + 0x80u * (g))	/* link training status, read only */
+#define NP6X_XAUI_SDS		16
+#define NP6X_XAUI_CMN		(NP6X_XAUI_SDS + 4)
+#define NP6X_XAUI_TOP		(NP6X_XAUI_CMN + 5)
+#define NP6X_XAUI_USX		(NP6X_XAUI_TOP + 48)
+#define NP6X_XAUI_MAC		(NP6X_XAUI_USX + 32)
+#define NP6X_XAUI_MACS		(NP6X_XAUI_MAC + 36)
+#define NP6X_XAUI_MISC		(NP6X_XAUI_MACS + 2)
+#define NP6X_XAUI_XPX		(NP6X_XAUI_MISC + 32)
+#define NP6X_XAUI_XGW		(NP6X_XAUI_XPX + 40)
+#define NP6X_XAUI_NR		(NP6X_XAUI_XGW + 2)
+
+static inline u32 fnp6x_xaui_off(unsigned int i, unsigned int mac)
+{
+	static const u8 sds[] = { 0x00, 0x08, 0x10, 0x18 }, usx[] = { 0x30, 0x60, 0x68 },
+			xpx[] = { 0x40, 0x50, 0x38, 0x20, 0x28 };
+
+	if (i < NP6X_XAUI_SDS)
+		return 0x16a00 + 0x80 * (i / 4) + sds[i % 4];
+	if (i < NP6X_XAUI_CMN)
+		return 0x16a40 + 8 * (i - NP6X_XAUI_SDS);
+	if (i < NP6X_XAUI_TOP)
+		return i == NP6X_XAUI_CMN ? 0x16c00 : 0x16c20 + 8 * (i - NP6X_XAUI_CMN - 1);
+	if (i < NP6X_XAUI_USX)
+		return 0x16000 + 0x80 * ((i - NP6X_XAUI_TOP) / 3) + usx[(i - NP6X_XAUI_TOP) % 3];
+	if (i < NP6X_XAUI_MAC)
+		return 0x13000 + 0x80 * mac + 4 * (i - NP6X_XAUI_USX);
+	if (i < NP6X_XAUI_MACS)
+		return 0x13000 + 0x80 * ((i - NP6X_XAUI_MAC) / 2) + ((i - NP6X_XAUI_MAC) % 2 ? 0x58 : 0x48);
+	if (i < NP6X_XAUI_MISC)
+		return i == NP6X_XAUI_MACS ? 0x448 : 0x1548;
+	if (i < NP6X_XAUI_XPX)
+		return 0x6900 + 8 * (i - NP6X_XAUI_MISC);
+	if (i < NP6X_XAUI_XGW)
+		return 0x13000 + 0x80 * (2 + (i - NP6X_XAUI_XPX) / 5) + xpx[(i - NP6X_XAUI_XPX) % 5];
+	return i == NP6X_XAUI_XGW ? 0x16ff0 : 0x16ff8;
+}
+
+/*
+ * 10G groups of the link to an external switch (xaui_init). The lane-mode
+ * word of the system controller (sysc 0x400) as the boot loader leaves it
+ * on such a board has bits 26-29 set: SERDES groups 0 and 1 in mode 4
+ * (USXGMII, one 10G lane each, the two lanes of the link), groups 2 and 3
+ * in mode 2. What the stock firmware writes for a group in a mode above 2:
+ *  - the transmit control of the four MAC ports of the group (2 + 4 * group
+ *    .. 5 + 4 * group) set to NP6X_MAC_TX_XG (slot 0x40, speed 3, bits 25
+ *    and 26; transmit enable not set there);
+ *  - USXGMII words of the group at NP6X_USX_BASE: 1 to the first word of
+ *    each of its four lane blocks (0x80 apart), the FEC word at +0x30
+ *    with bits 1:0 set in mode 4;
+ *  - the group word of the SERDES (0x16a50 + 0x80 * group) set to 3 and
+ *    the soft reset word of the group (0x16c20 + 8 * group) set to 0xf.
+ * Its indirect USXGMII register operations (NP6X_USX_CMD, NP6X_USX_DATA)
+ * are played by xaui_init bit 3 (fnp6x_usx_op_at).
+ */
+#define NP6X_SYSC_LANE_MODE		0x400	/* in the system window (np->sys + 0x100) */
+#define NP6X_SYSC_XG_BITS		GENMASK(29, 26)
+#define NP6X_MAC_TX_XG			0x060c0040u
+#define NP6X_XG_GROUPS			2u
+#define NP6X_XG_LANES			4u
+#define NP6X_XG_MAC0			2u	/* first MAC port of group 0 */
+#define NP6X_USX_BASE(g)		(0x16000u + 0x200u * (g))
+#define NP6X_USX_LANE(g, k)		(NP6X_USX_BASE(g) + 0x80u * (k))
+#define NP6X_USX_LANE_VAL		1u
+#define NP6X_USX_LANE_VAL2		0x00010001u	/* xaui_init bit 9 */
+#define NP6X_USX_FEC(g)			(NP6X_USX_BASE(g) + 0x30u)
+#define NP6X_USX_FEC_M4			GENMASK(1, 0)
+#define NP6X_SDS_GRP(g)			(0x16a50u + 0x80u * (g))
+#define NP6X_SDS_GRP_VAL		3u
+#define NP6X_SDS_PSC(g)			(0x16c20u + 8u * (g))
+#define NP6X_SDS_PSC_VAL		0xfu
+/*
+ * lane status of the 10G link (read only): port and common status of
+ * USXGMII lane l (0-7, lane k of group g = 4g + k, the lane of MAC port
+ * 2 + l). Locked: block lock and link, no high BER, FEC locked; the stock
+ * firmware reads 0x00280000 and 0x28 on a working link.
+ */
+#define NP6X_USX_PORT_STS(l)		(0x16008u + 0x80u * (l))
+#define NP6X_USX_COM_STS(l)		(0x16038u + 0x80u * (l))
+#define NP6X_USX_STS_LINK		BIT(19)
+#define NP6X_USX_STS_HI_BER		BIT(20)
+#define NP6X_USX_STS_BLOCK_LOCK		BIT(21)
+#define NP6X_USX_COM_FEC_LOCK		BIT(5)
+
+static inline bool fnp6x_usx_locked(u32 port_sts, u32 com_sts)
+{
+	return (port_sts & (NP6X_USX_STS_BLOCK_LOCK | NP6X_USX_STS_LINK | NP6X_USX_STS_HI_BER)) ==
+	       (NP6X_USX_STS_BLOCK_LOCK | NP6X_USX_STS_LINK) && (com_sts & NP6X_USX_COM_FEC_LOCK);
+}
+
+/*
+ * Lock check of the 10G link (fnp6x_xlink_step), one sample per link
+ * poll. CHECK: after a set-up of the lanes, locked when NP6X_XL_GOOD_N
+ * samples in a row are; not locked within the window (2 s, at least
+ * NP6X_XL_GOOD_N + 2 polls): a relaunch while the budget lasts, then
+ * FAILED. UP: NP6X_XL_BAD_N samples in a row not locked make it DOWN.
+ * DOWN and FAILED go UP after NP6X_XL_GOOD_N locked samples in a row and
+ * are never relaunched by the poll: a link that locked once, or a link
+ * that the relaunches did not bring up, is left alone (ethtool -r, the
+ * switch driver ask for a relaunch, within the budget).
+ */
+enum { NP6X_XL_OFF, NP6X_XL_CHECK, NP6X_XL_UP, NP6X_XL_DOWN, NP6X_XL_FAILED };
+enum { NP6X_XLA_NONE, NP6X_XLA_UP, NP6X_XLA_DOWN, NP6X_XLA_RELAUNCH, NP6X_XLA_GIVE_UP };
+#define NP6X_XL_GOOD_N		5u
+#define NP6X_XL_BAD_N		3u
+#define NP6X_XL_CHECK_MS	2000u
+#define NP6X_XL_REFILL_MS	60000u	/* relaunches allowed again this long after the last one */
+
+struct fnp6x_xlink {
+	u8 state;		/* NP6X_XL_* */
+	unsigned int tries;	/* relaunches since the last open */
+	u16 run;		/* samples in a row: locked (CHECK, DOWN, FAILED), not locked (UP) */
+	bool pending;		/* lane set-up deferred to the open of the 10G port */
+	unsigned long t0;	/* jiffies of the last set-up */
+	unsigned long t_up;	/* jiffies of the last UP */
+	u32 relaunches, drops, gave_up, asked, refused, manual;	/* since probe */
+	u32 cycles, cycle_bad;	/* SERDES cycles since probe, those not back as before */
+	u32 cycle_ms;		/* duration of the last SERDES cycle */
+	u32 sts[2], com[2];	/* last lane words (two lanes) */
+	u8 lane[2];		/* the lanes read */
+};
+
+/*
+ * one sample: <ms> since the set-up, <poll_ms> the poll period, <budget>
+ * the relaunches allowed; returns the action, the state and run updated
+ * (the caller does the relaunch and bumps tries)
+ */
+static inline unsigned int fnp6x_xlink_step(struct fnp6x_xlink *x, bool locked, unsigned int ms,
+					    unsigned int poll_ms, unsigned int budget)
+{
+	unsigned int win = NP6X_XL_CHECK_MS;
+
+	if ((NP6X_XL_GOOD_N + 2) * poll_ms > win)
+		win = (NP6X_XL_GOOD_N + 2) * poll_ms;
+	switch (x->state) {
+	case NP6X_XL_CHECK:
+		if (locked) {
+			if (++x->run < NP6X_XL_GOOD_N)
+				return NP6X_XLA_NONE;
+			x->state = NP6X_XL_UP;
+			x->run = 0;
+			return NP6X_XLA_UP;
+		}
+		x->run = 0;
+		if (ms < win)
+			return NP6X_XLA_NONE;
+		if (x->tries < budget)
+			return NP6X_XLA_RELAUNCH;
+		x->state = NP6X_XL_FAILED;
+		return NP6X_XLA_GIVE_UP;
+	case NP6X_XL_UP:
+		if (locked) {
+			x->run = 0;
+			return NP6X_XLA_NONE;
+		}
+		if (++x->run < NP6X_XL_BAD_N)
+			return NP6X_XLA_NONE;
+		x->state = NP6X_XL_DOWN;
+		x->run = 0;
+		return NP6X_XLA_DOWN;
+	case NP6X_XL_DOWN:
+	case NP6X_XL_FAILED:
+		if (!locked) {
+			x->run = 0;
+			return NP6X_XLA_NONE;
+		}
+		if (++x->run < NP6X_XL_GOOD_N)
+			return NP6X_XLA_NONE;
+		x->state = NP6X_XL_UP;
+		x->run = 0;
+		return NP6X_XLA_UP;
+	default:
+		return NP6X_XLA_NONE;
+	}
+}
+
+/* SERDES words told before and after a cycle: cmn_ctrl, cmn_sts, clk_en, eth_sts and pwr_sts of the four lanes */
+struct fnp6x_sds_snap {
+	u32 cmn, sts, clk, eth[4], pwr[4];
+};
+
+/*
+ * after a SERDES cycle: the signal and power status of every lane back as
+ * before it (bits 2:0 of eth_sts, bit 0 of pwr_sts), and the common
+ * block up (cmn_ctrl bits 1:0, cmn_sts bits 1:0); <lanes>: the lanes
+ * found off (bit = lane), 0 when all are back
+ */
+static inline unsigned int fnp6x_sds_back(const struct fnp6x_sds_snap *a,
+					  const struct fnp6x_sds_snap *b)
+{
+	unsigned int ln, off = 0;
+
+	for (ln = 0; ln < 4; ln++)
+		if ((b->eth[ln] & 7) != (a->eth[ln] & 7) || (b->pwr[ln] & 1) != (a->pwr[ln] & 1))
+			off |= 1u << ln;
+	if ((b->cmn & 3) != 3 || (b->sts & 3) != 3)
+		off |= 1u << 4;
+	return off;
+}
+/* xaui_init bits */
+#define NP6X_XAUI_INIT_MAC		BIT(0)	/* MAC transmit control and the uplink interface */
+#define NP6X_XAUI_INIT_USX		BIT(1)	/* lane words, group word, soft reset */
+#define NP6X_XAUI_INIT_FEC		BIT(2)	/* FEC word */
+#define NP6X_XAUI_INIT_IND		BIT(3)	/* indirect USXGMII register operations */
+#define NP6X_XAUI_INIT_CMD_GO		BIT(4)	/* their command word: bit 31 set, bit 30 = op */
+#define NP6X_XAUI_INIT_CMD_64		BIT(5)	/* their command word: one 64-bit store */
+#define NP6X_XAUI_INIT_XPX		BIT(6)	/* MAC words of xaui_macs: rx_ctrl, tx_ctrl, rx_max_len */
+#define NP6X_XAUI_INIT_PDQ		BIT(7)	/* que_ctrl of xaui_macs */
+#define NP6X_XAUI_INIT_PDQ_RMW		BIT(8)	/* bctrl and bctrlx of xaui_macs, bits 11:0 = 0x100 */
+#define NP6X_XAUI_INIT_LANE2		BIT(9)	/* lane words NP6X_USX_LANE_VAL2 instead of 1 */
+#define NP6X_XAUI_INIT_RXTAG		BIT(10)	/* rx_tag of xaui_macs, bits 0x40024000 cleared */
+#define NP6X_XAUI_INIT_TRUNK		BIT(11)	/* physical trunk prefill 0x6900-0x69f8 */
+#define NP6X_XAUI_INIT_TRUNK0		BIT(12)	/* physical trunk 0 = MAC ports 2 and 6 (ctrl word 0) */
+#define NP6X_XAUI_INIT_RXTAG_ST		BIT(13)	/* rx_tag of xaui_macs = NP6X_XPX_RXTAG_ST */
+#define NP6X_XAUI_INIT_PRT2LNK		BIT(14)	/* trunk 0 in the stock order: otrunk_prt2lnk, rx_tag, mask, ctrl */
+#define NP6X_XAUI_INIT_LIF_TRUNK	BIT(15)	/* output of the LIF of a 10G port: port sw_mac (the trunk) */
+#define NP6X_XAUI_INIT_CRC		BIT(16)	/* 0x1548 = NP6X_XG_CRC_ST after stage D */
+#define NP6X_XAUI_INIT_OPEN_RX		BIT(17)	/* open of a 10G port: receive control only */
+#define NP6X_XAUI_INIT_ALL		GENMASK(17, 0)
+
+/*
+ * MAC words the stock firmware writes on its MAC ports 0-17 at probe
+ * (xaui_init bits 6-8 and 10), on the MAC ports of xaui_macs only (within
+ * the 10G groups, ports 2-9), offsets from the MAC block of the port
+ * (mac0 + mac_step * port). Its queue set-up: rx_tag (0x58) with bits
+ * 0x40024000 cleared, que_ctrl (0x38) 0x2b292723, bits 11:0 of bctrl
+ * (0x20) and bctrlx (0x28) = 0x100, the other bits as found; written here
+ * first, before any receive control of ours and before the groups (a
+ * que_ctrl written with traffic on froze the SoC). Then its MAC set-up:
+ * receive control (bits 0x78fffff0 kept, 3 set), transmit control (bits
+ * 30:24 kept, the rest 0x0038d840; the 10G value of bit 0 is written
+ * after it), receive frame lengths 0x28000040. Each written word read
+ * back and told; a read back other than the value is counted, not an
+ * error.
+ */
+#define NP6X_XPX_RX_KEEP		0x78fffff0u
+#define NP6X_XPX_RX_SET			0x3u
+#define NP6X_XPX_TX_KEEP		0x7f000000u
+#define NP6X_XPX_TX_SET			0x0038d840u
+#define NP6X_XPX_RXLEN			0x28000040u
+#define NP6X_XPX_BCTRL			0x20u
+#define NP6X_XPX_BCTRLX			0x28u
+#define NP6X_XPX_BCTRL_MASK		0xfffu
+#define NP6X_XPX_BCTRL_VAL		0x100u
+#define NP6X_XPX_QUE_CTRL		0x38u
+#define NP6X_XPX_QUE_CTRL_VAL		0x2b292723u
+#define NP6X_XPX_RXTAG			0x58u
+#define NP6X_XPX_RXTAG_CLR		0x40024000u
+/* rx_tag of the stock firmware on the MAC ports of the link (buffer limits) */
+#define NP6X_XPX_RXTAG_ST		0x40090000u
+/*
+ * port tag (bits 11:0) of rx_tag on the MAC ports of the link (xaui_init
+ * bits 13 and 14, parameter xaui_tag): the LIF their frames are delivered
+ * to. A tag of 0 delivers them to LIF 0, the port LIF of the boot loader,
+ * not to the uplink interface; default: the tag of MAC port 2, the port
+ * of the uplink interface ((2 + 1) << 4, fnp6x_rx_tag()).
+ */
+#define NP6X_XAUI_TAG_DEF		0x030u
+
+/* the port tags admitted on the MAC ports of the link: 0 or the default */
+static inline int fnp6x_xaui_tag_ok(u32 tag)
+{
+	return tag == 0 || tag == NP6X_XAUI_TAG_DEF;
+}
+#define NP6X_XAUI_MACS_DEF		0x44u	/* MAC ports 2 and 6 */
+#define NP6X_XG_MAC_MASK		0x3fcu	/* MAC ports of the 10G groups (2-9) */
+#define NP6X_XPX_OFF(port, r)		(0x13000u + 0x80u * (port) + (r))
+
+static inline u32 fnp6x_xpx_rx(u32 old)
+{
+	return (old & NP6X_XPX_RX_KEEP) | NP6X_XPX_RX_SET;
+}
+
+static inline u32 fnp6x_xpx_tx(u32 old)
+{
+	return (old & NP6X_XPX_TX_KEEP) | NP6X_XPX_TX_SET;
+}
+
+static inline u32 fnp6x_xpx_bctrl(u32 old)
+{
+	return (old & ~NP6X_XPX_BCTRL_MASK) | NP6X_XPX_BCTRL_VAL;
+}
+
+static inline u32 fnp6x_xpx_rxtag(u32 old)
+{
+	return old & ~NP6X_XPX_RXTAG_CLR;
+}
+
+/*
+ * physical trunk prefill of the stock firmware (xaui_init bit 11), the
+ * last act of its hardware init: the 16 ptr2lnk mask words 0x6900 + 8 * i
+ * to 0xc0007000 and the 16 ctrl words 0x6980 + 8 * i to 0
+ */
+#define NP6X_TRUNK_MASK0		0x6900u
+#define NP6X_TRUNK_CTRL0		0x6980u
+#define NP6X_TRUNK_N			16
+#define NP6X_TRUNK_MASK_VAL		0xc0007000u
+/*
+ * ctrl word 0 of the stock firmware once its trunk is up (xaui_init
+ * bit 12, after the prefill): enabled (bit 31), two links (bits 11:8),
+ * base 0, the links of entries 0 and 1 of otrunk_prt2lnk (MAC ports 2
+ * and 6 there; that table written by bit 14 only)
+ */
+#define NP6X_TRUNK_CTRL0_VAL		0x80000200u
+#define NP6X_TRUNK_CTRL0_EN		BIT(31)
+#define NP6X_TRUNK_CTRL0_NUM		0x00000200u	/* first write of bit 14: two links, base 0 */
+#define NP6X_TRUNK0_MACS		0x44u		/* MAC ports of trunk 0: 2 and 6 */
+
+/*
+ * otrunk_prt2lnk (xaui_init bit 14): the links of the physical trunks, 64
+ * entries of 128 bits, command word at the base (index, bit 30 write, bit
+ * 31 busy), data words at +8, +0x10, +0x18, +0x20. An entry the stock
+ * firmware writes holds a MAC port in bits 4:0 and bit 5 set (word 0), the
+ * other words 0; trunk 0 = entries 0 and 1 (MAC ports 2 and 6, in
+ * ascending order), read back as written.
+ */
+#define NP6X_PRT2LNK			0x6680u
+#define NP6X_PRT2LNK_N			64u
+#define NP6X_PRT2LNK_VLD		BIT(5)
+#define NP6X_PRT2LNK_PORT		GENMASK(4, 0)
+
+static inline u32 fnp6x_prt2lnk_ent(unsigned int port)
+{
+	return NP6X_PRT2LNK_VLD | (port & NP6X_PRT2LNK_PORT);
+}
+
+/*
+ * Guard of otrunk_prt2lnk, that table only: <rd> (a board with sw_mac)
+ * admits the read command of an entry below NP6X_PRT2LNK_N; <wr> (while
+ * bit 14 of xaui_init runs) also its write command, word 0 an entry of
+ * fnp6x_prt2lnk_ent, the three other data words 0.
+ */
+static inline int fnp6x_prt2lnk_wr_allowed(u32 off, u32 val, int rd, int wr)
+{
+	if (off == NP6X_PRT2LNK)
+		return ((rd || wr) && val < NP6X_PRT2LNK_N) ||
+		       (wr && (val & NP6X_TBL_CMD_WRITE) &&
+			(val & ~NP6X_TBL_CMD_WRITE) < NP6X_PRT2LNK_N);
+	if (!wr)
+		return 0;
+	if (off == NP6X_PRT2LNK + 8)
+		return (val & ~NP6X_PRT2LNK_PORT) == NP6X_PRT2LNK_VLD;
+	return (off == NP6X_PRT2LNK + 0x10 || off == NP6X_PRT2LNK + 0x18 ||
+		off == NP6X_PRT2LNK + 0x20) && !val;
+}
+
+/*
+ * 0x1548 (xaui_init bit 16): stage D leaves all its bits set; the stock
+ * firmware of the board with sw_mac sets bits 10 and 14 only (its two MAC
+ * ports on a lane of their own, dmz and mgmt), after its trunk and LIFs.
+ */
+#define NP6X_XG_CRC			0x1548u
+#define NP6X_XG_CRC_ST			0x4400u
+
+static inline int fnp6x_trunk_fill_val(u32 off, u32 *val)
+{
+	if (off & 7 || off < NP6X_TRUNK_MASK0 || off >= NP6X_TRUNK_CTRL0 + 8 * NP6X_TRUNK_N)
+		return 0;
+	*val = off < NP6X_TRUNK_CTRL0 ? NP6X_TRUNK_MASK_VAL : 0;
+	return 1;
+}
+
+/*
+ * Indirect USXGMII registers of a group, as the stock firmware plays them
+ * for a group in a mode above 2: data word at +0x68 first, then the
+ * command word at +0x60 (register number in bits 15:0), then a wait for
+ * bit 31 of the command word to read clear; for an even op the data word
+ * is read back and compared, (read & 0xffff) == data, a mismatch only told.
+ * Per group: op 1 register 2 data 0 (no read back), the four lane words,
+ * op 0 registers 0, 1, 2 data 0, then op 0 registers 0x10-0x17 with the
+ * values of fnp6x_usx_op_at.
+ * The command word itself, chosen by xaui_init (one format per load):
+ *  - neither bit 4 nor bit 5: the 32-bit word is the register number;
+ *  - bit 4: the register number with bit 31 set and bit 30 = op;
+ *  - bit 5: one 64-bit store, low word the register number, high word
+ *    0xff80 (op 0) or 0xffc0 (op 1).
+ */
+#define NP6X_USX_CMD(g)			(NP6X_USX_BASE(g) + 0x60u)
+#define NP6X_USX_CMD_HI(g)		(NP6X_USX_BASE(g) + 0x64u)
+#define NP6X_USX_DATA(g)		(NP6X_USX_BASE(g) + 0x68u)
+#define NP6X_USX_CMD_BUSY		BIT(31)
+#define NP6X_USX_CMD_OP1		BIT(30)
+#define NP6X_USX_POLLS			10000u	/* x 10 us: 100 ms per operation */
+#define NP6X_USX_PRE			1u	/* operations before the lane words */
+#define NP6X_USX_OPS			12u	/* operations per group */
+
+enum { NP6X_USX_FMT_REG, NP6X_USX_FMT_GO, NP6X_USX_FMT_64, NP6X_USX_FMT_BAD };
+
+struct fnp6x_usx_op {
+	u8 op;
+	u8 reg;
+	u16 data;
+};
+
+/* operation <i> of a group (0 .. NP6X_USX_OPS - 1), in the stock order */
+static inline struct fnp6x_usx_op fnp6x_usx_op_at(unsigned int i)
+{
+	static const struct fnp6x_usx_op ops[NP6X_USX_OPS] = {
+		{ 1, 0x02, 0 },
+		{ 0, 0x00, 0 }, { 0, 0x01, 0 }, { 0, 0x02, 0 },
+		{ 0, 0x10, 0x68c1 }, { 0, 0x11, 0x0021 }, { 0, 0x12, 0xc4f0 }, { 0, 0x13, 0x00e6 },
+		{ 0, 0x14, 0x65c5 }, { 0, 0x15, 0x009b }, { 0, 0x16, 0x79a2 }, { 0, 0x17, 0x003d },
+	};
+
+	return ops[i < NP6X_USX_OPS ? i : 0];
+}
+
+/* format of the command word from xaui_init (bits 4, 5) */
+static inline unsigned int fnp6x_usx_fmt(unsigned int xi)
+{
+	switch (xi & (NP6X_XAUI_INIT_CMD_GO | NP6X_XAUI_INIT_CMD_64)) {
+	case 0:
+		return NP6X_USX_FMT_REG;
+	case NP6X_XAUI_INIT_CMD_GO:
+		return NP6X_USX_FMT_GO;
+	case NP6X_XAUI_INIT_CMD_64:
+		return NP6X_USX_FMT_64;
+	default:
+		return NP6X_USX_FMT_BAD;
+	}
+}
+
+/* the 32-bit command word (low word of the 64-bit store) */
+static inline u32 fnp6x_usx_cmd(unsigned int fmt, unsigned int op, unsigned int reg)
+{
+	u32 cmd = reg & 0xffff;
+
+	if (fmt == NP6X_USX_FMT_GO)
+		cmd |= NP6X_USX_CMD_BUSY | ((op & 1) ? NP6X_USX_CMD_OP1 : 0);
+	return cmd;
+}
+
+/* high word of the 64-bit store */
+static inline u32 fnp6x_usx_cmd_hi(unsigned int op)
+{
+	return 0xff80u | ((op & 1) ? 0x40u : 0);
+}
+
+/* read back of the data word after an even op */
+static inline bool fnp6x_usx_rb_ok(u32 rb, u32 data)
+{
+	return (rb & 0xffff) == data;
+}
+
+/* the indirect words xaui_init may write: data, command (any format), high word */
+static inline int fnp6x_usx_ind_allowed(unsigned int g, u32 off, u32 val)
+{
+	unsigned int i, f;
+
+	for (i = 0; i < NP6X_USX_OPS; i++) {
+		struct fnp6x_usx_op o = fnp6x_usx_op_at(i);
+
+		if (off == NP6X_USX_DATA(g) && val == o.data)
+			return 1;
+		for (f = NP6X_USX_FMT_REG; f < NP6X_USX_FMT_BAD; f++)
+			if (off == NP6X_USX_CMD(g) && val == fnp6x_usx_cmd(f, o.op, o.reg))
+				return 1;
+		if (off == NP6X_USX_CMD_HI(g) && val == fnp6x_usx_cmd_hi(o.op))
+			return 1;
+	}
+	return 0;
+}
+
+/* MAC port <port> in one of the 10G groups */
+static inline bool fnp6x_xg_mac(unsigned int port)
+{
+	return port >= NP6X_XG_MAC0 && port < NP6X_XG_MAC0 + NP6X_XG_GROUPS * NP6X_XG_LANES;
+}
+
+/*
+ * Words of a 10G port written at open (fnp6x_mac_setup_locked): all four
+ * (receive control, transmit control, rx_tag, receive frame lengths), or,
+ * with xaui_init bit 17 on a board with sw_mac, the receive control only:
+ * the others stay as xaui_init left them, as the stock firmware's open
+ * does (its receive enable writes the receive control alone).
+ */
+#define NP6X_OPEN_RX			BIT(0)
+#define NP6X_OPEN_TX			BIT(1)
+#define NP6X_OPEN_TAG			BIT(2)
+#define NP6X_OPEN_RXLEN			BIT(3)
+#define NP6X_OPEN_ALL			GENMASK(3, 0)
+
+static inline unsigned int fnp6x_open_words(int sw_mac, unsigned int xi, unsigned int port)
+{
+	return sw_mac && (xi & NP6X_XAUI_INIT_OPEN_RX) && fnp6x_xg_mac(port) ? NP6X_OPEN_RX :
+									      NP6X_OPEN_ALL;
+}
+
+/*
+ * Output port of the LIF of a port (sublink of otrunk_portcfg): its MAC
+ * port, or, with xaui_init bit 15, for a port on the 10G link (<xport>) of
+ * a board with sw_mac, the port sw_mac: the physical trunk of the link, as
+ * the stock firmware sets the LIFs of the switch ports.
+ */
+static inline unsigned int fnp6x_lif_out_port(unsigned int sw_mac, unsigned int xi, int xport,
+					      unsigned int port)
+{
+	return sw_mac && xport && (xi & NP6X_XAUI_INIT_LIF_TRUNK) ? sw_mac : port;
+}
+
+/*
+ * Words read before and after the open of a 10G port (debugfs "xaui"):
+ * receive control, transmit control, receive frame lengths, rx_tag and
+ * qctlx of MAC ports 2 and 6, then 0x1548, trunk mask 0 and ctrl 0; then
+ * three table words (fnp6x_xopen_snap): otrunk_prt2lnk entries 0 and 1
+ * (word 0) and word 1 of the output entry of the LIF.
+ */
+#define NP6X_XOPEN_REGS			13
+#define NP6X_XOPEN_N			(NP6X_XOPEN_REGS + 3)
+
+static inline u32 fnp6x_xopen_off(unsigned int i)
+{
+	static const u8 r[] = { 0x40, 0x48, 0x50, 0x58, 0x60 };
+
+	if (i < 10)
+		return NP6X_XPX_OFF(i < 5 ? 2 : 6, r[i % 5]);
+	return i == 10 ? NP6X_XG_CRC : i == 11 ? NP6X_TRUNK_MASK0 : NP6X_TRUNK_CTRL0;
+}
+
+/* FEC word of a group in mode 4: bits 1:0 set, the others as found */
+static inline u32 fnp6x_usx_fec(u32 old)
+{
+	return old | NP6X_USX_FEC_M4;
+}
+
+/* the guard of xaui_init, open while it runs: its words and values only */
+static inline int fnp6x_xaui_wr_allowed(u32 off, u32 val, u32 old, int open)
+{
+	unsigned int g, k;
+	u32 w;
+
+	if (!open)
+		return 0;
+	for (g = 0; g < NP6X_XG_GROUPS; g++) {
+		for (k = 0; k < NP6X_XG_LANES; k++)
+			if (off == NP6X_USX_LANE(g, k))
+				return val == NP6X_USX_LANE_VAL || val == NP6X_USX_LANE_VAL2;
+		if (off == NP6X_USX_FEC(g))
+			return val == fnp6x_usx_fec(old);
+		if (off == NP6X_SDS_GRP(g))
+			return val == NP6X_SDS_GRP_VAL;
+		if (off == NP6X_SDS_PSC(g))
+			return val == NP6X_SDS_PSC_VAL;
+		if (off == NP6X_USX_CMD(g) || off == NP6X_USX_CMD_HI(g) || off == NP6X_USX_DATA(g))
+			return fnp6x_usx_ind_allowed(g, off, val);
+	}
+	if (off == NP6X_TRUNK_CTRL0 && (val == NP6X_TRUNK_CTRL0_VAL || val == NP6X_TRUNK_CTRL0_NUM))
+		return 1;
+	if (fnp6x_trunk_fill_val(off, &w))
+		return val == w;
+	if (off == NP6X_XG_CRC)
+		return val == NP6X_XG_CRC_ST;
+	/* the MAC words of bits 6-8, 10, 13 and 14, MAC ports of the 10G groups only */
+	for (k = NP6X_XG_MAC0; fnp6x_xg_mac(k); k++) {
+		if (off == NP6X_XPX_OFF(k, NP6X_MAC_RX_CTRL))
+			return val == fnp6x_xpx_rx(old);
+		if (off == NP6X_XPX_OFF(k, NP6X_MAC_TX_CTRL))
+			return val == fnp6x_xpx_tx(old);
+		if (off == NP6X_XPX_OFF(k, NP6X_MAC_RX_MAX_LEN))
+			return val == NP6X_XPX_RXLEN;
+		if (off == NP6X_XPX_OFF(k, NP6X_XPX_QUE_CTRL))
+			return val == NP6X_XPX_QUE_CTRL_VAL;
+		if (off == NP6X_XPX_OFF(k, NP6X_XPX_BCTRL) || off == NP6X_XPX_OFF(k, NP6X_XPX_BCTRLX))
+			return val == fnp6x_xpx_bctrl(old);
+		if (off == NP6X_XPX_OFF(k, NP6X_XPX_RXTAG))
+			return val == fnp6x_xpx_rxtag(old) ||
+			       ((fnp6x_xaui_tag_ok(val & NP6X_MAC_RX_PORT_TAG)) &&
+				((val & ~NP6X_MAC_RX_PORT_TAG) == NP6X_XPX_RXTAG_ST ||
+				 (val & ~NP6X_MAC_RX_PORT_TAG) == (old & ~NP6X_MAC_RX_PORT_TAG)));
+	}
+	return 0;
+}
+
+/*
  * PMA of the SERDES (serdes_full): written by direct CPU
  * stores, outside the NP window and never through the p2a bridge, at
  * NP6X_PMA_PHYS (common block 0xfc100000, lanes 0xfc110000 + 0x800 * lane,
@@ -939,6 +1555,17 @@ static inline unsigned int fnp6x_serdes_full_stages(unsigned int mode)
 		return 0;
 	}
 }
+
+/*
+ * Order of the SERDES bring-up (fnp6x_serdes_setup). 0: the boot loader's
+ * (cmn_ctrl 0 -> 1 -> 3, power request of the four lanes, then clk_en).
+ * CLK: clk_en opened before cmn_ctrl bit 1, the common block leaving its
+ * reset with the clocks running, as the stock firmware does; the order of
+ * a board with sw_mac, whose waits in a SERDES cycle are bounded to
+ * NP6X_SDS_WAIT_US each.
+ */
+#define NP6X_SDS_ORD_CLK		BIT(1)
+#define NP6X_SDS_WAIT_US		1000000
 
 /* PMA word read in mode 2: differs from the value of the list (16 bits) */
 static inline int fnp6x_pma_differs(u32 now, u32 val)
@@ -1268,12 +1895,15 @@ static inline int fnp6x_wr_allowed(const struct fnp6x_layout *l, u32 off, u32 va
 		return (gpio_ok & NP6X_GPIO_OK_G7 && val == BIT(NP6X_PHY_RESET_GPIO)) ||
 		       (gpio_ok & NP6X_GPIO_OK_G6 && val == BIT(NP6X_PHY_EN_GPIO) &&
 			off != l->gpio_lo + NP6X_GPIO_OUT_CLR) ||
-		       (gpio_ok & NP6X_GPIO_OK_80F && fnp6x_one_bit_of(val, NP6X_80F_RESET_LO));
+		       (gpio_ok & NP6X_GPIO_OK_80F && fnp6x_one_bit_of(val, NP6X_80F_RESET_LO)) ||
+		       (gpio_ok & NP6X_GPIO_OK_100F && fnp6x_one_bit_of(val, NP6X_100F_RESET_LO));
 	if (off == l->gpio_hi + NP6X_GPIO_OUT_CLR || off == l->gpio_hi + NP6X_GPIO_OUT_SET ||
 	    off == l->gpio_hi + NP6X_GPIO_DIR_SET)
 		return (gpio_ok & NP6X_GPIO_OK_H25 && val == BIT(NP6X_PHY_RESET_H25)) ||
 		       (gpio_ok & NP6X_GPIO_OK_80F && fnp6x_one_bit_of(val, NP6X_80F_HI_LOW) &&
-			off != l->gpio_hi + NP6X_GPIO_OUT_SET);
+			off != l->gpio_hi + NP6X_GPIO_OUT_SET) ||
+		       (gpio_ok & NP6X_GPIO_OK_100F && fnp6x_one_bit_of(val, NP6X_100F_HI_HIGH) &&
+			off != l->gpio_hi + NP6X_GPIO_OUT_CLR);
 	return 0;
 }
 
@@ -1327,6 +1957,272 @@ static inline int fnp6x_xgw_wr_allowed(u32 off, u32 val, int armed, u32 back_l, 
 		return val == NP6X_XG_WAITH_STOCK || val == back_h;
 	return 0;
 }
+
+/*
+ * osw hrx_thr0 / hrx_thr1: threshold of each host receive queue of the
+ * egress switch, 16 bits per queue (q0 0:15, q1 16:31; q2, q3 the same in
+ * hrx_thr1), 0xf in every field after a reset. The module parameter
+ * hrx_thr gives one value for the four fields, 0x1 to 0x3f (a range kept
+ * well inside the field). Its own guard, never in fnp6x_wr_allowed: open
+ * only at probe (fnp6x_hrx_thr_setup), for a word whose two fields hold
+ * the same value of that range, or for the word found before (put back
+ * on a mismatch).
+ */
+#define NP6X_OSW_HRX_THR_RESET		0xf
+#define NP6X_OSW_HRX_THR_MIN		0x1
+#define NP6X_OSW_HRX_THR_MAX		0x3f
+#define NP6X_OSW_HRX_THR_WORD(v)	(((u32)(v) << 16) | (u32)(v))
+
+static inline int fnp6x_hrxt_word_ok(u32 val)
+{
+	u32 v = val & 0xffff;
+
+	return val == NP6X_OSW_HRX_THR_WORD(v) &&
+	       v >= NP6X_OSW_HRX_THR_MIN && v <= NP6X_OSW_HRX_THR_MAX;
+}
+
+static inline int fnp6x_hrxt_wr_allowed(u32 off, u32 val, int armed, u32 back0, u32 back1)
+{
+	if (!armed)
+		return 0;
+	if (off == NP6X_OSW_HRX_THR0)
+		return fnp6x_hrxt_word_ok(val) || val == back0;
+	if (off == NP6X_OSW_HRX_THR1)
+		return fnp6x_hrxt_word_ok(val) || val == back1;
+	return 0;
+}
+
+/* ---------------------------------------------------------------- egress queue words */
+/*
+ * Output queue of a MAC port (block NP6X_XPX_OFF(port, 0)): frames, buffer
+ * and pointer words (+0x00..+0x30), then que_ctrl (+0x38), four admission
+ * thresholds of 6 bits, one per class: q0 5:0, q1 13:8, q2 21:16, q3 29:24.
+ * Which frames each class holds on this part is not established. Read
+ * under load: bctrl 31:24 follows the frames in the queue, bctrl 11:0 the
+ * limit in blocks (256), bctrlx 23:12 the blocks in use; bctrl 23:12
+ * stays 0. A queue counts as empty at probe only with bctrl 31:12 and
+ * bctrlx 23:12 all 0. Plain reads; the frame and block words are
+ * counters, read by difference.
+ * pdq_host_th sets the q0 field of que_ctrl, pdq_fwd_th the q1, q2 and q3
+ * fields (classes 1 to 3), in one write of the final
+ * word, every other bit as read. Its own guard, never in
+ * fnp6x_wr_allowed: open only at probe, for one port at a time (the
+ * offset armed), for the word armed or the word found before (put back
+ * on a mismatch); the word armed differs from the word found in the four
+ * fields only, each changed field 1 to 63 except 0xf (the value never put
+ * in a queue field of the egress header path).
+ */
+#define NP6X_EGQ_WPCNT			0x00u
+#define NP6X_EGQ_RPCNT			0x08u
+#define NP6X_EGQ_WBCNT			0x10u
+#define NP6X_EGQ_RBCNT			0x18u
+#define NP6X_EGQ_PCTRL			0x30u
+#define NP6X_EGQ_DBG_PBRD		0x68u
+#define NP6X_EGQ_DBG_PBAC		0x70u
+#define NP6X_EGQ_DBG_MISC		0x78u
+#define NP6X_EGQ_BC_FRAMES		GENMASK(31, 24)	/* bctrl */
+#define NP6X_EGQ_BC_MID			GENMASK(23, 12)	/* bctrl */
+#define NP6X_EGQ_BC_LIMIT		GENMASK(11, 0)	/* bctrl */
+#define NP6X_EGQ_BC_BUSY		GENMASK(31, 12)	/* bctrl: 0 on an empty queue */
+#define NP6X_EGQ_BX_BLOCKS		GENMASK(23, 12)	/* bctrlx: 0 on an empty queue */
+#define NP6X_EGQ_Q0			GENMASK(5, 0)
+#define NP6X_EGQ_QFWD			(GENMASK(13, 8) | GENMASK(21, 16) | GENMASK(29, 24))
+#define NP6X_EGQ_FIELDS			(NP6X_EGQ_Q0 | NP6X_EGQ_QFWD)
+#define NP6X_EGQ_TH_MAX			0x3fu
+#define NP6X_EGQ_TH_BAD			0xfu
+/*
+ * xpx_qctlx (+0x60) of the same port: htx_pbamax 9:0, the host transmit
+ * buffer limit of the port (0xc from the boot loader on the 1G ports),
+ * qx_limit 18:12. htx_pbamax sets 9:0, 1 to 0x1ff, every other bit as
+ * read; a plain word of the base guard (also written at the open of a
+ * lan port, qctlx).
+ */
+#define NP6X_EGQ_X_PBA			GENMASK(9, 0)
+#define NP6X_EGQ_X_QXL			GENMASK(18, 12)
+#define NP6X_EGQ_PBA_MAX		0x1ffu
+
+static inline int fnp6x_egq_pba_ok(unsigned int pba)
+{
+	return pba >= 1 && pba <= NP6X_EGQ_PBA_MAX;
+}
+
+static inline u32 fnp6x_egq_pba_word(u32 old, unsigned int pba)
+{
+	return (old & ~NP6X_EGQ_X_PBA) | ((u32)pba & NP6X_EGQ_X_PBA);
+}
+
+static inline int fnp6x_egq_th_ok(unsigned int th)
+{
+	return th >= 1 && th <= NP6X_EGQ_TH_MAX && th != NP6X_EGQ_TH_BAD;
+}
+
+/*
+ * que_ctrl with the q0 field = th (0: as read) and the q1, q2, q3 fields
+ * = fwd (0: as read), every other bit as read
+ */
+static inline u32 fnp6x_egq_word(u32 old, unsigned int th, unsigned int fwd)
+{
+	u32 w = old;
+
+	if (th)
+		w = (w & ~NP6X_EGQ_Q0) | ((u32)th & NP6X_EGQ_Q0);
+	if (fwd)
+		w = (w & ~NP6X_EGQ_QFWD) | (((u32)fwd & NP6X_EGQ_TH_MAX) * 0x01010100u);
+	return w;
+}
+
+static inline int fnp6x_egq_wr_allowed(u32 off, u32 val, u32 armed, u32 want, u32 back)
+{
+	unsigned int s;
+
+	if (!armed || off != armed)
+		return 0;
+	if (val == back)
+		return 1;
+	if (val != want || ((val ^ back) & ~NP6X_EGQ_FIELDS))
+		return 0;
+	for (s = 0; s < 32; s += 8)
+		if ((((val ^ back) >> s) & NP6X_EGQ_TH_MAX) &&
+		    !fnp6x_egq_th_ok((val >> s) & NP6X_EGQ_TH_MAX))
+			return 0;
+	return 1;
+}
+/* ---------------------------------------------------------------- end egress queue words */
+
+/* ---------------------------------------------------------------- host transmit priority meter */
+/*
+ * A token bucket per board port over the frames the host sends to it, in
+ * bytes on the wire: frame + FCS 4 + preamble and SFD 8 + gap 12, the VLAN
+ * tag of the host tag counted, at least 84. While the host stays under
+ * txd_prio_mbps on a port, its frames take the descriptor bits of the
+ * fast class (prio 1, spo_qwait 1): served ahead of the offloaded frames,
+ * held in the ring rather than dropped. Once the bucket is empty, the
+ * frames of that port take the bits of the normal class (prio 0,
+ * spo_qwait 0: the descriptor of a frame with no setting) until the bucket
+ * is full again: a port goes back to the fast class at most once per
+ * burst/rate. A frame that finds tokens goes in whole (the bucket may go
+ * below 0 by one frame): any frame size passes, the long-run rate is exact.
+ *
+ * Tokens in units of 2^-30 byte; refill = elapsed ns * mult, mult =
+ * mbps * 2^30 / 8000 computed once per value of the rate: no division per
+ * frame, no fraction of a byte lost between two frames. Clock =
+ * ktime_get_ns(), monotonic and shared by all the CPUs (local_clock() may
+ * drift between CPUs); a reading lower than the last one would add nothing.
+ * A pause of 2^32 ns (4.29 s) or more fills the bucket (exact for a burst
+ * up to rate * 4.29 s, 536 KB at 1 Mbit/s). No lock here: the caller holds
+ * the lock of the transmit ring.
+ */
+#define NP6X_TXP_SHIFT			30
+#define NP6X_TXP_MBPS_MAX		10000u
+#define NP6X_TXP_DT_MAX			(1ULL << 32)
+#define NP6X_TXP_WIRE_OVH		24u	/* FCS 4, preamble and SFD 8, gap 12 */
+#define NP6X_TXP_WIRE_MIN		84u
+#define NP6X_TXP_VLAN			4u
+#define NP6X_TXP_BURST_MIN		NP6X_TXP_WIRE_MIN
+#define NP6X_TXP_BURST_MAX		(1u << 24)
+#define NP6X_TXD2_TXP_FAST		(FIELD_PREP(NP6X_TXD2_PRIO, 1) | NP6X_TXD2_QWAIT)
+#define NP6X_TXD2_TXP_NORMAL		0u
+
+struct fnp6x_txp {
+	u64 t;			/* clock of the last refill, ns */
+	s64 tok;		/* tokens, 2^-30 byte, at most the burst */
+	bool over;		/* bucket emptied, not full again yet */
+	u64 fast_frames, fast_bytes, normal_frames, overs;
+};
+
+/* refill factor of a rate (Mbit/s, 1 to NP6X_TXP_MBPS_MAX, higher taken as the max) */
+static inline u32 fnp6x_txp_mult(unsigned int mbps)
+{
+	if (mbps > NP6X_TXP_MBPS_MAX)
+		mbps = NP6X_TXP_MBPS_MAX;
+	return (u32)(((u64)mbps << NP6X_TXP_SHIFT) / 8000);
+}
+
+/* bytes on the wire of a frame of flen bytes (no FCS, no host tag), VLAN tag added on the way out or not */
+static inline unsigned int fnp6x_txp_wire(unsigned int flen, bool vlan)
+{
+	unsigned int w = flen + NP6X_TXP_WIRE_OVH + (vlan ? NP6X_TXP_VLAN : 0);
+
+	return w < NP6X_TXP_WIRE_MIN ? NP6X_TXP_WIRE_MIN : w;
+}
+
+/* one frame of <wire> bytes at clock <now> (ns): true = fast class, its tokens taken */
+static inline bool fnp6x_txp_take(struct fnp6x_txp *m, u64 now, u32 mult, unsigned int burst,
+				  unsigned int wire)
+{
+	s64 cap, lim;
+
+	if (burst < NP6X_TXP_BURST_MIN)
+		burst = NP6X_TXP_BURST_MIN;
+	if (burst > NP6X_TXP_BURST_MAX)
+		burst = NP6X_TXP_BURST_MAX;
+	cap = (s64)burst << NP6X_TXP_SHIFT;
+	/*
+	 * In the normal class the refill may pass the burst by this frame: the
+	 * frame that ends the wait comes some time after the bucket is full,
+	 * and that time is not lost (the rate stays exact whatever the burst
+	 * and the frame spacing); the bucket is at most full again after it.
+	 */
+	lim = m->over ? cap + ((s64)wire << NP6X_TXP_SHIFT) : cap;
+	if (now > m->t) {
+		u64 dt = now - m->t;
+
+		/* dt < 2^32 and mult < 2^31: the product fits */
+		if (dt >= NP6X_TXP_DT_MAX || m->tok >= lim || dt * mult >= (u64)(lim - m->tok))
+			m->tok = lim;
+		else
+			m->tok += dt * mult;
+		m->t = now;
+	}
+	if (m->tok > lim)	/* burst lowered */
+		m->tok = lim;
+	if (m->over) {
+		if (m->tok < cap) {
+			m->normal_frames++;
+			return false;
+		}
+		m->over = false;
+	}
+	m->tok -= (s64)wire << NP6X_TXP_SHIFT;
+	if (m->tok <= 0) {
+		m->over = true;
+		m->overs++;
+	}
+	m->fast_frames++;
+	m->fast_bytes += wire;
+	return true;
+}
+
+/*
+ * Small frames: those of at most <small> bytes on the wire (ping, ARP, TCP
+ * SYN and pure ACK, DNS) take a bucket of their own, at a quarter of the
+ * rate and of the burst. A large flow of the host that empties the bucket
+ * of its port then leaves them in the fast class; the quarter bounds what
+ * a flood of small frames takes ahead of the offloaded frames, the two
+ * buckets together 1.25 times the rate. small under 84 (0): one bucket for
+ * every frame, as before.
+ */
+#define NP6X_TXP_SMALL_SHIFT		2	/* a quarter */
+
+/* one frame of <wire> bytes at clock <now> (ns), bucket by size: true = fast class */
+static inline bool fnp6x_txp_frame(struct fnp6x_txp *big, struct fnp6x_txp *sm, u64 now, u32 mult,
+				   unsigned int burst, unsigned int small, unsigned int wire)
+{
+	if (wire > small)
+		return fnp6x_txp_take(big, now, mult, burst, wire);
+	if (burst > NP6X_TXP_BURST_MAX)
+		burst = NP6X_TXP_BURST_MAX;
+	return fnp6x_txp_take(sm, now, mult >> NP6X_TXP_SMALL_SHIFT, burst >> NP6X_TXP_SMALL_SHIFT, wire);
+}
+
+/* control bits of word 2: <base> (the descriptor settings) while the meter is off */
+static inline u32 fnp6x_txp_ctl(u32 base, bool on, bool fast)
+{
+	if (!on)
+		return base;
+	return fast ? NP6X_TXD2_TXP_FAST : NP6X_TXD2_TXP_NORMAL;
+}
+/* ---------------------------------------------------------------- end host transmit priority meter */
 
 /*
  * Jumbo frame test:
@@ -1992,6 +2888,78 @@ static inline int fnp6x_bmsr_link(int bmsr)
 	return fnp6x_bmsr_present(bmsr) && (bmsr & NP6X_BMSR_LSTATUS);
 }
 
+/*
+ * Speed and duplex of a PHY whose register 17 is not the Marvell one
+ * (identifier read, not 0x0141): clause 22 registers only, read only,
+ * resolved as genphy_read_status does. No link (BMSR): unknown.
+ * Autonegotiation off (BMCR): speed and duplex bits of BMCR.
+ * Autonegotiation on: unknown until complete or on a master/slave
+ * failure; else the best mode both ends advertise, 1000 first (CTRL1000
+ * and STAT1000, when BMSR has extended status), then ADVERTISE & LPA.
+ * A register read in error (< 0) = unknown. *full: full duplex.
+ */
+#define NP6X_MII_BMCR_SPEED1000		0x0040
+#define NP6X_MII_BMCR_FULLDPLX		0x0100
+#define NP6X_MII_BMCR_ANENABLE		0x1000
+#define NP6X_MII_BMCR_SPEED100		0x2000
+#define NP6X_MII_BMSR_ANEGCOMPLETE	0x0020
+#define NP6X_MII_BMSR_ESTATEN		0x0100
+#define NP6X_MII_ADV_10HALF		0x0020	/* ADVERTISE and LPA */
+#define NP6X_MII_ADV_10FULL		0x0040
+#define NP6X_MII_ADV_100HALF		0x0080
+#define NP6X_MII_ADV_100FULL		0x0100
+#define NP6X_MII_CTL1000_HALF		0x0100
+#define NP6X_MII_CTL1000_FULL		0x0200
+#define NP6X_MII_STAT1000_HALF		0x0400
+#define NP6X_MII_STAT1000_FULL		0x0800
+#define NP6X_MII_STAT1000_MSFAIL	0x8000
+
+static inline int fnp6x_phy_std_speed(int bmcr, int bmsr, int adv, int lpa, int ctl1000,
+				      int stat1000, int *full)
+{
+	int c;
+
+	*full = 0;
+	if (bmcr < 0 || !fnp6x_bmsr_link(bmsr))
+		return 0;
+	if (!(bmcr & NP6X_MII_BMCR_ANENABLE)) {
+		*full = !!(bmcr & NP6X_MII_BMCR_FULLDPLX);
+		if (bmcr & NP6X_MII_BMCR_SPEED1000)
+			return 1000;
+		return bmcr & NP6X_MII_BMCR_SPEED100 ? 100 : 10;
+	}
+	if (!(bmsr & NP6X_MII_BMSR_ANEGCOMPLETE))
+		return 0;
+	if (bmsr & NP6X_MII_BMSR_ESTATEN) {
+		if (ctl1000 < 0 || stat1000 < 0 || (stat1000 & NP6X_MII_STAT1000_MSFAIL))
+			return 0;
+		if ((ctl1000 & NP6X_MII_CTL1000_FULL) && (stat1000 & NP6X_MII_STAT1000_FULL)) {
+			*full = 1;
+			return 1000;
+		}
+		if ((ctl1000 & NP6X_MII_CTL1000_HALF) && (stat1000 & NP6X_MII_STAT1000_HALF))
+			return 1000;
+	}
+	if (adv < 0 || lpa < 0)
+		return 0;
+	c = adv & lpa;
+	if (c & (NP6X_MII_ADV_100FULL | NP6X_MII_ADV_100HALF)) {
+		*full = !!(c & NP6X_MII_ADV_100FULL);
+		return 100;
+	}
+	if (c & (NP6X_MII_ADV_10FULL | NP6X_MII_ADV_10HALF)) {
+		*full = !!(c & NP6X_MII_ADV_10FULL);
+		return 10;
+	}
+	return 0;
+}
+
+/* register 17 in the Marvell layout: the PHY identifier says so (0x0141) */
+static inline int fnp6x_phy_id_marvell(int id1)
+{
+	return id1 >= 0 && (id1 & 0xffff) == 0x0141;
+}
+
 static inline u32 fnp6x_mdio_cmd(int op, int phy, int reg, u16 data)
 {
 	return FIELD_PREP(NP6X_MDIO_C22, 1) | FIELD_PREP(NP6X_MDIO_OP, op) |
@@ -2121,15 +3089,30 @@ static inline unsigned int fnp6x_rx_lif(const u8 *t)
 	return (t[4] & 3) << 8 | t[5];
 }
 
-/* transmit descriptor of a single-segment frame (len: host tag included) */
+/*
+ * control bits of word 2 of a transmit descriptor: prio (0 to 7; out of
+ * range: 0), prio_renew, spo_qwait; stock = prio 1 and spo_qwait 1, prio
+ * then taken from stock only when prio is 0. All 0: none set.
+ */
+static inline u32 fnp6x_txd_ctl(int stock, unsigned int prio, int renew, int qwait)
+{
+	if (prio > NP6X_TXD2_PRIO_MAX)
+		prio = 0;
+	if (stock && !prio)
+		prio = 1;
+	return FIELD_PREP(NP6X_TXD2_PRIO, prio) | (renew ? NP6X_TXD2_PRIO_RENEW : 0) |
+	       (qwait || stock ? NP6X_TXD2_QWAIT : 0);
+}
+
+/* transmit descriptor of a single-segment frame (len: host tag included; ctl: fnp6x_txd_ctl) */
 static inline void fnp6x_txd(u32 *d, u32 dma, u32 addr_hi, unsigned int link,
-			     unsigned int len, int stock)
+			     unsigned int len, u32 ctl)
 {
 	d[0] = dma;
 	d[1] = addr_hi | FIELD_PREP(NP6X_TXD1_PORT, link) |
 	       FIELD_PREP(NP6X_TXD1_FRAME_LEN, len - NP6X_HTAG_LEN);
 	d[2] = FIELD_PREP(NP6X_TXD2_SEG_LEN, len) | NP6X_TXD2_EOP | NP6X_TXD2_HOST_INIT |
-	       (stock ? NP6X_TXD2_STOCK : 0);
+	       (ctl & (NP6X_TXD2_QWAIT | NP6X_TXD2_PRIO | NP6X_TXD2_PRIO_RENEW));
 	d[3] = 0;
 }
 
@@ -2265,6 +3248,21 @@ static const struct fnp6x_pcs_step fnp6x_qsgmii_lane_steps[] = {
 };
 
 static const struct fnp6x_pcs_step fnp6x_qsgmii_an_steps[] = {
+	{ 0x04, 0x0001, 0x0001 },
+	{ 0x00, 0x1340, NP6X_PCS_CTRL_RB_MASK },
+};
+
+/*
+ * SGMII lane of a port of its own (100F: dmz and mgmt), the state the boot
+ * loader leaves on the mgmt lane: link timer 0x30d40 (registers 0x12/0x13),
+ * interface mode 0x4b (low five bits compared: 0x0b, SGMII framing,
+ * PHY-driven autonegotiation, gigabit), autonegotiation word 1 (SGMII),
+ * then control 0x1340 (autonegotiation on and restarted). Verified writes.
+ */
+static const struct fnp6x_pcs_step fnp6x_sgmii_lane_steps[] = {
+	{ 0x12, 0x0d40, 0xffff },
+	{ 0x13, 0x0003, 0x001f },
+	{ 0x14, 0x004b, 0x001f },
 	{ 0x04, 0x0001, 0x0001 },
 	{ 0x00, 0x1340, NP6X_PCS_CTRL_RB_MASK },
 };
@@ -2567,23 +3565,29 @@ static inline u32 fnp6x_tcc_mask(const struct fnp6x_layout *l, unsigned int idx)
 }
 
 /*
- * xpx_qctlx of a port as the vendor host interface set-up sets it on all 18 ports:
- * qx_limit (18:12) = 0x10 (bits 15:12 cleared, 18:16 = 1), htx_pbamax and
- * the other bits as found (0x0001000c under the stock firmware).
+ * xpx_qctlx of a port with qx_limit (18:12) = qx, htx_pbamax and the other
+ * bits as found. The vendor host interface set-up sets 0x10 on all 18 ports
+ * (bits 15:12 cleared, 18:16 = 1; 0x0001000c under the stock firmware).
+ * qx 0: the word as found; above the field: the field maximum (0x7f).
  */
-static inline u32 fnp6x_xpx_qctlx(u32 old)
+#define NP6X_PQ_QX_STOCK		0x10u
+static inline u32 fnp6x_xpx_qctlx(u32 old, unsigned int qx)
 {
-	return (old & ~NP6X_PQ_QX_LIMIT) | FIELD_PREP(NP6X_PQ_QX_LIMIT, 0x10);
+	if (!qx)
+		return old;
+	if (qx > FIELD_MAX(NP6X_PQ_QX_LIMIT))
+		qx = FIELD_MAX(NP6X_PQ_QX_LIMIT);
+	return (old & ~NP6X_PQ_QX_LIMIT) | FIELD_PREP(NP6X_PQ_QX_LIMIT, qx);
 }
 
 /*
  * htx_pbamax (9:0) of xpx_qctlx, host transmit buffer limit of the
- * port (0xc under the loader and the stock firmware); 0 = kept.
+ * port (0xc under the loader and the stock firmware); 1 to 0x1ff, else (0 included) kept.
  */
 #define NP6X_PQ_HTX_PBAMAX		GENMASK(9, 0)
 static inline u32 fnp6x_xpx_qctlx_pba(u32 v, unsigned int pba)
 {
-	if (!pba || pba > 0x3ff)
+	if (!pba || pba > 0x1ff)
 		return v;
 	return (v & ~NP6X_PQ_HTX_PBAMAX) | FIELD_PREP(NP6X_PQ_HTX_PBAMAX, pba);
 }
@@ -2935,6 +3939,19 @@ static const struct fnp6x_ddr fnp6x_ddr_40f_wide =
 	NP6X_DDR(0x76000000U, 160, 0x7c000000U, 64, 0x77000000U, 80, true);
 static const struct fnp6x_ddr fnp6x_ddr_80f =
 	NP6X_DDR(0xf0000000U, 256, 0xf3000000U, 128, 0xfb000000U, 80, false);
+/*
+ * 100F: the stock firmware gives the NP 0xEAC00000-0xFFFFFFFF (TCE at the
+ * base, PHT 128 MiB at 0xEC000000, OFT 152 MiB at 0xF4000000), above the
+ * first bank of the RAM of Linux (0-0xE97FFFFF) and over peripherals of
+ * the CPU: never mapped by the CPU, as on the 80F. Within it, the rules
+ * above: the window starts at 0xEB000000, the first 16 MiB boundary, its
+ * low 16 MiB (TCE and the other blocks) right below the PHT; the PHT at
+ * its stock place; the OFT at its stock base, bounded to 128 MiB (1 Mi
+ * buckets, NP6X_SSE_MAX_BUCKETS): its 1216 Ki buckets would exceed the
+ * most a table is known to hold here.
+ */
+static const struct fnp6x_ddr fnp6x_ddr_100f =
+	NP6X_DDR(0xeb000000U, 336, 0xec000000U, 128, 0xf4000000U, 128, false);
 
 #define NP6X_SSE_BUCKET			128
 #define NP6X_SSE_MIN_BUCKETS		1024
@@ -4550,6 +5567,43 @@ static inline int fnp6x_ext_cand(const struct fnp6x_iswp_ent *e, unsigned int nv
 		if (e->vsid == NP6X_VL_VSID(k))
 			return (int)j;
 	return -1;
+}
+
+/*
+ * swdev_ext_trunk: the same test for the trunk LIF of a bond slot, the
+ * bond a port of the bridge of the VS through its trunk: <lif0> the trunk
+ * LIF of slot 0, <ntr> slots, <tr_in> bit b = the trunk of slot b a member
+ * of the VS (0: none, nothing told). The slot, or -1.
+ */
+static inline int fnp6x_ext_cand_tr(const struct fnp6x_iswp_ent *e, unsigned int nvs, u32 tr_in,
+				    unsigned int lif0, unsigned int ntr)
+{
+	unsigned int k, b;
+
+	if (!tr_in || !e->valid || e->lif < lif0 || e->lif >= lif0 + ntr)
+		return -1;
+	b = e->lif - lif0;
+	if (b >= 32 || !(tr_in & BIT(b)) || (e->mac[0] & 1) ||
+	    !(e->mac[0] | e->mac[1] | e->mac[2] | e->mac[3] | e->mac[4] | e->mac[5]))
+		return -1;
+	for (k = 0; k < nvs && k < NP6X_VL_VS_MAX; k++)
+		if (e->vsid == NP6X_VL_VSID(k))
+			return (int)b;
+	return -1;
+}
+
+/*
+ * a told entry toward <lif> still has its port in the VS: a member LIF
+ * (bit lif - 64 of <in_mask>) or the trunk LIF of a slot (bit of <tr_in>)
+ */
+static inline int fnp6x_ext_lif_in(unsigned int lif, u32 in_mask, u32 tr_in, unsigned int lif0,
+				   unsigned int ntr)
+{
+	if (lif >= lif0 && lif < lif0 + ntr)
+		return lif - lif0 < 32 && (tr_in & BIT(lif - lif0));
+	if (lif < NP6X_EXT_PLIF0 || lif - NP6X_EXT_PLIF0 >= 32)
+		return 0;
+	return !!(in_mask & BIT(lif - NP6X_EXT_PLIF0));
 }
 
 /* the same station toward the same LIF in the same VS (the VID is not compared) */
@@ -6298,13 +7352,13 @@ static inline int fnp6x_ft_vs_ok(int in_vs, int out_vs, int swr, int mix)
  * key of the SSE entry of a flow
  * whose input is a member of the VS (<swr>: a flow between two members,
  * or from a member to a port out of the VS). A frame switched by the IVS while
- * the members are in the W-S1 form (not <vl_form>) is looked up with pid_in
+ * the members are in the untagged form (not <vl_form>) is looked up with pid_in
  * = the vsid of the VS and in_vid 0 (grid of sse_cmd: 200/200 at (72, 0), 0
  * at the 18 other points, the LIF of the member 65/0 included); a flow
  * whose input is out of the VS or <vskey> 0 (ft_swr_vskey N) keep the LIF of input
  * and its VID. In the VLAN form (<vl_form>, not measured) the key
  * candidate is <vkey> (ft_swr_vkey): 0 = the LIF of the
- * member and its VID, 1 = vsid and vid 0 (the measured W-S1 form), 2 = vsid
+ * member and its VID, 1 = vsid and vid 0 (the measured untagged form), 2 = vsid
  * and the VID, 3 = the LIF of the member and vid 0. Writes <*lif> <*vid>.
  */
 static inline void fnp6x_ft_swr_key(int swr, int vl_form, int vskey, unsigned int vkey,
@@ -6343,7 +7397,7 @@ static inline void fnp6x_ft_swr_key(int swr, int vl_form, int vskey, unsigned in
  * the VS. In the VLAN form (<vl_on>, one VS per VID, vsid 0x48 + 3k) the
  * IVS switches a frame in the VS of its VID: the tag <in_vid>, or the PVID
  * <pvid> of the input port when untagged. That VS is the one whose face
- * the frame reaches, hence its vsid in the key, as the VS 0x48 in the W-S1
+ * the frame reaches, hence its vsid in the key, as the VS 0x48 in the untagged
  * form. <vids>[k] = VID of the VS k (0: slot free), <hw> bit k = the VS k
  * written (k 0 always). The VS 0x48 when <on> is 0 or out of the VLAN form;
  * 0 (no VS) with no VID or a VID without a written VS: the NP does not switch
@@ -6399,7 +7453,7 @@ static inline unsigned int fnp6x_vl_rx_vid(int tagged, u16 tci, u16 pvid)
  * of a member port (the source the NP writes on the wire, act_smac): set to
  * the bridge MAC <brmac> while <n> flows between two members of the VS
  * whose rule writes the bridge MAC leave by it, with <on> (ft_swr_iswamac),
- * the VS up (<up>), the port a member (<member>) in the W-S1 form (not
+ * the VS up (<up>), the port a member (<member>) in the untagged form (not
  * <vl_form>); put back once <applied> (the MAC written, 0 none) is no longer
  * wanted; written again when the bridge MAC changed. NP6X_BII_*.
  */

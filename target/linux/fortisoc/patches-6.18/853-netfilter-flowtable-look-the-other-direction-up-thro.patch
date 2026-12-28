@@ -1,0 +1,114 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: look the other direction up through xfrm for IPv6 and without packet offload
+
+nft_flow_route() takes the route of the direction of the packet from
+the skb, looked up through xfrm by the forward path, but looks the route
+of the other direction up with nf_route(), which never goes through
+xfrm. A flow set up by a packet of a direction no policy covers then
+sends the other direction out of the plain route, in clear past its
+output policy, for the life of the flow: a direct path is never checked
+again, and a neighbour path keeps a route that stays valid. Any packet
+of the flow may set it up: the first one past the handshake, or the
+first one after a teardown, as when a policy added for a flow takes it
+back and a packet of the uncovered direction comes first.
+
+The lookup through xfrm of the other direction was done for IPv4 only,
+and only with NF_FLOW_TABLE_XFRM_OFFLOAD. Do it for IPv6 too, and with
+any XFRM kernel: keys of the other direction as sent, as for IPv4. It
+costs one xfrm lookup per flow set up, none per packet; without output
+policy xfrm_lookup() returns the route at once. A policy that blocks or
+a state not yet there sets no flow up, as for IPv4.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -231,16 +231,20 @@
+ 	return 0;
+ }
+ 
+-#if IS_ENABLED(CONFIG_NF_FLOW_TABLE_XFRM_OFFLOAD)
++#ifdef CONFIG_XFRM
+ /* Look the route of the other direction up through xfrm, as the forward
+- * path does for its packets: without it, a flow set up by a packet received
+- * through a tunnel sends the other direction out of the tunnel. Such a
+- * packet does set flows up with packet offload: the forward policy check
+- * consumes the secpath of the packets the device decrypted, so the flow
+- * offload expression does not see it. The flow
++ * path does for its packets: without it, a flow set up by a packet of a
++ * direction no policy covers sends the other direction in clear past its
++ * output policy, for the life of the flow (a direct path is never looked
++ * up again). Any packet of the flow may set it up: the first one past the
++ * handshake, or the first one after a teardown, as when a new policy took
++ * the flow back. It also comes with packet offload: the forward policy
++ * check consumes the secpath of the packets the device decrypted, so the
++ * flow offload expression does not see it. The flow
+  * keys are those of the packets of the other direction as sent, after NAT,
+  * since the forward path looks the policy up again once NAT changed them.
+- * On error, including a blocking policy, the route is released.
++ * On error, including a blocking policy or a state not yet there, the
++ * route is released and no flow is set up.
+  */
+ static int nft_flow_route_xfrm(struct net *net, const struct nf_conn *ct,
+ 			       enum ip_conntrack_dir dir,
+@@ -252,19 +256,35 @@
+ 	struct flowi fl;
+ 
+ 	memset(&fl, 0, sizeof(fl));
+-	fl.u.ip4.saddr = t->dst.u3.ip;
+-	fl.u.ip4.daddr = t->src.u3.ip;
+-	fl.u.ip4.flowi4_proto = t->dst.protonum;
+-	switch (t->dst.protonum) {
+-	case IPPROTO_TCP:
+-	case IPPROTO_UDP:
+-		fl.u.ip4.fl4_sport = t->dst.u.all;
+-		fl.u.ip4.fl4_dport = t->src.u.all;
+-		break;
++	if (t->src.l3num == NFPROTO_IPV6) {
++		fl.u.ip6.saddr = t->dst.u3.in6;
++		fl.u.ip6.daddr = t->src.u3.in6;
++		fl.u.ip6.flowi6_proto = t->dst.protonum;
++		switch (t->dst.protonum) {
++		case IPPROTO_TCP:
++		case IPPROTO_UDP:
++			fl.u.ip6.fl6_sport = t->dst.u.all;
++			fl.u.ip6.fl6_dport = t->src.u.all;
++			break;
++		}
++		fl.u.ip6.flowi6_oif = (*dst)->dev->ifindex;
++		fl.u.ip6.flowi6_mark = route_fl->u.ip6.flowi6_mark;
++		fl.u.ip6.flowlabel = route_fl->u.ip6.flowlabel;
++	} else {
++		fl.u.ip4.saddr = t->dst.u3.ip;
++		fl.u.ip4.daddr = t->src.u3.ip;
++		fl.u.ip4.flowi4_proto = t->dst.protonum;
++		switch (t->dst.protonum) {
++		case IPPROTO_TCP:
++		case IPPROTO_UDP:
++			fl.u.ip4.fl4_sport = t->dst.u.all;
++			fl.u.ip4.fl4_dport = t->src.u.all;
++			break;
++		}
++		fl.u.ip4.flowi4_oif = (*dst)->dev->ifindex;
++		fl.u.ip4.flowi4_mark = route_fl->u.ip4.flowi4_mark;
++		fl.u.ip4.flowi4_dscp = route_fl->u.ip4.flowi4_dscp;
+ 	}
+-	fl.u.ip4.flowi4_oif = (*dst)->dev->ifindex;
+-	fl.u.ip4.flowi4_mark = route_fl->u.ip4.flowi4_mark;
+-	fl.u.ip4.flowi4_dscp = route_fl->u.ip4.flowi4_dscp;
+ 
+ 	xdst = xfrm_lookup(net, *dst, &fl, NULL, 0);
+ 	if (IS_ERR(xdst)) {
+@@ -316,9 +336,8 @@
+ 		return -ENOENT;
+ 	}
+ 
+-#if IS_ENABLED(CONFIG_NF_FLOW_TABLE_XFRM_OFFLOAD)
+-	if (nft_pf(pkt) == NFPROTO_IPV4 &&
+-	    nft_flow_route_xfrm(nft_net(pkt), ct, dir, &fl, &other_dst) < 0) {
++#ifdef CONFIG_XFRM
++	if (nft_flow_route_xfrm(nft_net(pkt), ct, dir, &fl, &other_dst) < 0) {
+ 		dst_release(this_dst);
+ 		return -ENOENT;
+ 	}

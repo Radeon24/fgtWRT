@@ -26,6 +26,26 @@
 			"desc": "Length of a host receive buffer in bytes; largest MTU = rx_buf - 92"
 		},
 		{
+			"name": "rx_buf_mtu",
+			"type": "bool",
+			"default": 1,
+			"apply": "live",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Receive buffers of 2048 bytes while every port MTU is 1956 or less, rx_buf only once a port needs more (off: rx_buf always; a frame then holds rx_buf of memory in a socket queue)"
+		},
+		{
+			"name": "rx_low_mem",
+			"type": "bool",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Receive buffers below 4 GiB when the RAM extends beyond the 32-bit DMA mask of the NP, so that no frame is bounced (off: allocation anywhere; no effect on a board whose RAM is all below 4 GiB)"
+		},
+		{
 			"name": "jumbo",
 			"type": "bool",
 			"default": 1,
@@ -238,6 +258,76 @@
 			"desc": "Set the credit thresholds of the host queues on the internal link to the stock values at probe"
 		},
 		{
+			"name": "xaui_init",
+			"type": "uint",
+			"default": 0,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 262143,
+			"desc": "Set-up of the 10G link to an external switch at probe, a mask of steps (0: the steps of the board, those of the 100F there, none on a board without such a link; any other value replaces them)"
+		},
+		{
+			"name": "xaui_tag",
+			"type": "uint",
+			"default": 48,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 48,
+			"desc": "Port tag of the MAC ports of the link to an external switch, used by some steps of xaui_init (48: the LIF of the uplink interface; 0: cleared; no other value)"
+		},
+		{
+			"name": "xaui_macs",
+			"type": "uint",
+			"default": 68,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1020,
+			"desc": "MAC ports of the link to an external switch whose MAC words some steps of xaui_init write (bit = port, ports 2-9; 68: ports 2 and 6)"
+		},
+		{
+			"name": "xaui_defer",
+			"type": "bool",
+			"default": 1,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Set up the lanes of the 10G link to an external switch at the first open of its port, once the switch is up (off: at probe, before the switch)"
+		},
+		{
+			"name": "xaui_check",
+			"type": "bool",
+			"default": 0,
+			"apply": "load",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "Trial: carrier of the 10G link to an external switch from the lock bits of its lanes, with relaunches when they do not lock (off: carrier on at the open, the lock bits only shown)"
+		},
+		{
+			"name": "xaui_retries",
+			"type": "uint",
+			"default": 3,
+			"apply": "live",
+			"level": "expert",
+			"min": 0,
+			"max": 10,
+			"desc": "Relaunches of the set-up of the 10G link to an external switch allowed after an open, when asked (ethtool -r, which the switch driver uses when its side does not lock), each after a dump of the link words to the log (0: none)"
+		},
+		{
+			"name": "xaui_fault",
+			"type": "uint",
+			"default": 0,
+			"apply": "live",
+			"level": "expert",
+			"min": 0,
+			"max": 1000,
+			"desc": "Test of the lock check of the 10G link to an external switch: the next n samples of its lanes are taken as not locked, whatever they read (0: none)"
+		},
+		{
 			"name": "rxq_size",
 			"type": "uint",
 			"default": 256,
@@ -249,6 +339,16 @@
 				1024
 			],
 			"desc": "Entries of each host receive queue (256, 512 or 1024)"
+		},
+		{
+			"name": "hrx_thr",
+			"type": "uint",
+			"default": 15,
+			"apply": "load",
+			"level": "expert",
+			"min": 1,
+			"max": 63,
+			"desc": "Threshold of each host receive queue of the egress switch, the same in the four fields, at probe (15: reset value, not written)"
 		},
 		{
 			"name": "rx_fin_count",
@@ -1344,6 +1444,16 @@
 			"min": 0,
 			"max": 1,
 			"desc": "Offload in clear the connections no IPsec policy matches"
+		},
+		{
+			"name": "xs_fast",
+			"type": "uint",
+			"default": 1,
+			"apply": "live",
+			"level": "expert",
+			"min": 0,
+			"max": 1,
+			"desc": "At an IPsec policy change, take back first the offloaded flows its selector matches"
 		},
 		{
 			"name": "lf_dead_gate",

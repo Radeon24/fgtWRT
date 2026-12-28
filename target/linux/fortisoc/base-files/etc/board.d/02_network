@@ -41,6 +41,34 @@ fortinet,fg80f)
 	ucidef_set_interface "a" device "a" protocol "none"
 	ucidef_set_interface "b" device "b" protocol "none"
 	;;
+fortinet,fg100f)
+	# mgmt and dmz are ports of the network processor; port1-port12,
+	# wan1, wan2, ha1 and ha2 are DSA ports of the switch behind it
+	# (driver bcm5334x-dsa), and so are the SFP+ cages x1 and x2 (10G).
+	# port1-port12 are bridged to the LAN, the usual OpenWrt defaults;
+	# wan1 is the WAN; mgmt is an interface of its own, never a member of
+	# the LAN bridge, left unconfigured as on the 100D: the stock
+	# firmware's 192.168.1.99/24 would overlap the LAN (192.168.1.1/24).
+	# dmz, wan2, ha1, ha2, x1 and x2 are left unconfigured too. Without
+	# the switch driver, only the serial console gives access. Every port
+	# keeps its factory address, the base MAC address of the board plus
+	# the offset of its jack (dmz 0, mgmt 1, wan1 2, wan2 3, ha1 4, ha2 5,
+	# port1-port12 6-17, x1 18, x2 19): the NP driver sets dmz and mgmt,
+	# the device tree gives the DSA ports theirs. No macaddr is set
+	# here: br-lan takes the address of port1 (base + 6), the lowest of
+	# its members, and the WAN that of wan1 (base + 2, the address the
+	# switch ports shared before).
+	ucidef_set_interfaces_lan_wan \
+		"port1 port2 port3 port4 port5 port6 port7 port8 port9 port10 port11 port12" \
+		"wan1"
+	ucidef_set_interface "mgmt" device "mgmt" protocol "none"
+	ucidef_set_interface "dmz" device "dmz" protocol "none"
+	ucidef_set_interface "wan2" device "wan2" protocol "none"
+	ucidef_set_interface "ha1" device "ha1" protocol "none"
+	ucidef_set_interface "ha2" device "ha2" protocol "none"
+	ucidef_set_interface "x1" device "x1" protocol "none"
+	ucidef_set_interface "x2" device "x2" protocol "none"
+	;;
 fortinet,fgt40f-3g4g|\
 fortinet,fwf40f|\
 fortinet,fwf40f-3g4g)

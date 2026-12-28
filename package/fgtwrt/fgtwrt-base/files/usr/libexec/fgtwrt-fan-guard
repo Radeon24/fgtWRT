@@ -1,0 +1,207 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# fgtwrt-fan-guard: temperature guard of a "points" fan profile, run by
+# /etc/init.d/fgtwrt as a procd instance next to the profile.
+#
+# A "points" profile lowers some duty cycles of the tables that the fan
+# chip follows by itself; the chip still raises the fans from its own
+# sensor, but it does not see the other sensors of the board (CPU, switch).
+# This guard watches them: when one of them reaches its limit, when a
+# required sensor cannot be read, or when a fan runs below RPM on two
+# readings in a row, the firmware duty cycles are put back on every
+# channel (fgtwrt-fan -R); the profile comes back once every sensor is
+# HYST degrees below its limit and the fans turn again. A sensor marked
+# optional is looked up at every step (its driver may be loaded later)
+# and ignored while it is absent or unreadable; a negative reading is
+# unreadable. Nothing is written while
+# all is well, and nothing on exit (the service puts the firmware values
+# back when it stops).
+#
+# Usage: fgtwrt-fan-guard -c "PWM N:P ..." [-c ...] -t "HWMON INPUT MAX [optional]"
+#                         [-t ...] [-f FAN] [-r RPM] [-m MIN] [-H HYST] [-i SECONDS] [-1]
+#   -c   a channel: sysfs path of pwmN, then the duty cycles of its points
+#        (as fgtwrt-fan -P)
+#   -t   a temperature: hwmon name, input number (tempN_input), limit in
+#        degrees C, and "optional" for a sensor that may be absent
+#   -f   sysfs path of a fanN_input (stall detection)
+#   -r   lowest fan speed, RPM (default 1000)
+#   -m   lowest duty cycle (fgtwrt-fan -m, default 64)
+#   -H   hysteresis in degrees C (default 5)
+#   -i   polling interval in seconds (default 10)
+#   -1   one step, no loop (tests)
+
+FAN_TOOL="${FGTWRT_FAN:-/usr/sbin/fgtwrt-fan}"
+. "${FGTWRT_LIB:-/lib/functions/fgtwrt.sh}"
+
+CHANNELS=
+TEMPS=
+FANS=
+RPM=1000
+MIN=64
+HYST=5
+INTERVAL=10
+ONCE=0
+NL='
+'
+
+log() {
+	logger -t fgtwrt-fan-guard -p "daemon.$1" "$2"
+	[ -z "$FGTWRT_FAN_STDERR" ] || echo "fgtwrt-fan-guard: $2" >&2
+}
+
+die() {
+	log err "$1"
+	exit 2
+}
+
+is_uint() {
+	case "$1" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+while getopts "c:t:f:r:m:H:i:1" opt; do
+	case "$opt" in
+	c) CHANNELS="$CHANNELS$OPTARG$NL" ;;
+	t) TEMPS="$TEMPS$OPTARG$NL" ;;
+	f) FANS="$FANS $OPTARG" ;;
+	r) RPM="$OPTARG" ;;
+	m) MIN="$OPTARG" ;;
+	H) HYST="$OPTARG" ;;
+	i) INTERVAL="$OPTARG" ;;
+	1) ONCE=1 ;;
+	*) die "usage: see the header of $0" ;;
+	esac
+done
+
+[ -n "$CHANNELS" ] || die "no channel (-c)"
+[ -n "$TEMPS" ] || die "no temperature (-t)"
+for v in "$RPM" "$MIN" "$HYST" "$INTERVAL"; do
+	is_uint "$v" && [ "${#v}" -le 5 ] || die "not an unsigned integer: '$v'"
+done
+[ "$INTERVAL" -ge 1 ] || die "interval below 1 s"
+REQUIRED=0
+while read -r name input max opt; do
+	[ -n "$name" ] || continue
+	is_uint "$input" && is_uint "$max" && [ "${#max}" -le 3 ] ||
+		die "bad temperature '$name $input $max'"
+	[ "$HYST" -lt "$max" ] || die "hysteresis not below the limit of $name"
+	case "$opt" in
+	'') REQUIRED=1 ;;
+	optional) ;;
+	*) die "bad temperature option '$opt'" ;;
+	esac
+done <<EOF
+$TEMPS
+EOF
+[ "$REQUIRED" = 1 ] || die "no required temperature"
+
+ALARM=0
+LOW=0
+HOT=
+WARM=0
+
+# Reads every sensor: HOT = why the firmware values are needed (empty if
+# none), WARM = 1 if a sensor is within HYST of its limit.
+sensors() {
+	local name input max opt dir v f r
+	HOT=
+	WARM=0
+	while read -r name input max opt; do
+		[ -n "$name" ] || continue
+		v=
+		dir="$(fgtwrt_hwmon_dir "$name")" &&
+			v="$(cat "$dir/temp${input}_input" 2>/dev/null)"
+		# a negative reading is a sensor fault: unreadable
+		if ! is_uint "$v"; then
+			[ "$opt" = optional ] && continue
+			HOT="$name unreadable"
+			return
+		fi
+		if [ "$v" -ge $((max * 1000)) ]; then
+			HOT="$name at $((v / 1000)) C"
+			return
+		fi
+		[ "$v" -lt $(((max - HYST) * 1000)) ] || WARM=1
+	done <<EOF
+$TEMPS
+EOF
+	r=0
+	for f in $FANS; do
+		v="$(cat "$f" 2>/dev/null)"
+		is_uint "$v" && [ "$v" -ge "$RPM" ] || r=1
+	done
+	if [ "$r" = 1 ]; then
+		LOW=$((LOW + 1))
+		[ "$LOW" -lt 2 ] || HOT="fan below $RPM RPM"
+	else
+		LOW=0
+	fi
+}
+
+# Firmware duty cycles on every channel, in the order given.
+firmware() {
+	local pwm duty rc=0
+	while read -r pwm duty; do
+		[ -n "$pwm" ] || continue
+		"$FAN_TOOL" -p "$pwm" -R || rc=1
+	done <<EOF
+$CHANNELS
+EOF
+	return $rc
+}
+
+# Duty cycles of the profile on every channel, in the order given.
+profile() {
+	local pwm duty rc=0
+	while read -r pwm duty; do
+		[ -n "$pwm" ] || continue
+		"$FAN_TOOL" -p "$pwm" -P "$duty" -m "$MIN" || rc=1
+	done <<EOF
+$CHANNELS
+EOF
+	return $rc
+}
+
+step() {
+	sensors
+	if [ -n "$HOT" ]; then
+		[ "$ALARM" = 1 ] && return 0
+		log warn "$HOT: firmware fan table"
+		ALARM=1
+		firmware || { log err "cannot put the firmware fan table back"; return 1; }
+		return 0
+	fi
+	[ "$ALARM" = 1 ] && [ "$WARM" = 0 ] && [ "$LOW" = 0 ] || return 0
+	if profile; then
+		ALARM=0
+		log notice "temperatures back below the limits: profile fan table"
+	else
+		firmware
+	fi
+	return 0
+}
+
+SLEEPER=
+trap '[ -z "$SLEEPER" ] || kill "$SLEEPER" 2>/dev/null; exit 0' TERM INT HUP
+
+if [ "$ONCE" = 1 ]; then
+	# state of a previous step (tests): ALARM given by the environment
+	ALARM="${FGTWRT_GUARD_ALARM:-0}"
+	LOW="${FGTWRT_GUARD_LOW:-0}"
+	step
+	rc=$?
+	echo "alarm=$ALARM low=$LOW"
+	exit $rc
+fi
+
+log info "watching $(echo "$TEMPS" | awk 'NF { printf "%s%s>=%s%s", s, $1, $3, ($4 ? "?" : ""); s = " " }')"
+while :; do
+	step || exit 1
+	sleep "$INTERVAL" &
+	SLEEPER=$!
+	wait "$SLEEPER"
+	SLEEPER=
+done

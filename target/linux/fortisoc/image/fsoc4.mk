@@ -137,6 +137,43 @@ define Device/fortinet_fg-80f
 endef
 TARGET_DEVICES += fortinet_fg-80f
 
+# FortiGate 100F: same FortiSOC4, eight cores, eMMC; 4 GiB of RAM on the
+# first hardware generation, 8 GiB on the second, one image for both (the
+# boot loader adds the RAM above 4 GiB to the device tree it hands over).
+# The installer of the slot, as on the 40F and the 80F (partition 2 of the
+# eMMC at sector 786440). Front ports: dmz and mgmt on the network
+# processor; port1 to port12, wan1, wan2, ha1, ha2, x1 and x2 on the
+# switch behind it (DSA ports over its 10G link to the network
+# processor); port13 to port20 not driven yet. The boot
+# loader of this model checks its own name in the TFTP image (FG100F, the
+# name of the gzip member of the stock images of this model).
+define Device/fortinet_fg-100f
+  $(Device/fortinet_fg-40f)
+  DEVICE_VENDOR := Fortinet
+  DEVICE_MODEL := FortiGate 100F
+  FORTIGATE_MODEL := FG100F
+  # Container of 32 MiB (65 528 sectors), rootfs_data from L2 + 65536:
+  # the same value as FG100F_CONTAINER_SECTORS in fortinet-fg100f.dts
+  FORTIGATE_CONTAINER_SECTORS := 65528
+  # Device tree variant (fortinet-fg100f.dts), as on the 40F and the 80F:
+  # none (default, the same as DTS_CPPFLAGS=-DFG100F_PERSIST: installer
+  # windows and rootfs_data of the installed image) or make
+  # DTS_CPPFLAGS=-DFG100F_STRICT (no write window, no rootfs_data: images
+  # booted from RAM)
+  DEVICE_DTS := fortinet-fg100f
+  # The reset button as on the 40F (gpio-button-hotplug); the two power
+  # supplies are read in /sys/class/gpio (psu1, psu2, gpio-export node, no
+  # package); the hardware monitor of the board (NCT7802Y, hwmon); the PCIe
+  # root complex (pcie-fsoc4, stage=1 at boot as on the FortiWiFi 40F),
+  # whose bus holds the switch of the front ports; the switch driver
+  # (kmod-bcm5334x-dsa) is loaded at boot with readonly=0 (modules.mk):
+  # it sets the switch up and creates its DSA ports.
+  DEVICE_PACKAGES := $(FSOC4_PACKAGES) kmod-gpio-button-hotplug \
+	kmod-hwmon-nct7802 kmod-pcie-fsoc4 kmod-bcm5334x-dsa
+  SUPPORTED_DEVICES := fortinet,fg100f
+endef
+TARGET_DEVICES += fortinet_fg-100f
+
 # FortiWiFi 40F-3G4G: the 40F board plus a QCA9984 radio (PCI id 168c:0046,
 # surveyed under FortiOS) on the PCIe root complex (ath10k, the QCA9984
 # firmware) and an EM7565

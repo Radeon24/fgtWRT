@@ -753,8 +753,8 @@ static inline int fnp6x_dbg_tbl_open(const struct fnp6x_dbg_tbl *t, u32 idx, uns
 /*
  * Step z: the
  * tables the stock table init zeroes at every stock start
- * and that nothing of ours writes, in descriptor order (stock table descriptors,
- * ctrl, size, width read there). Every entry written 0
+ * and that nothing of ours writes, in the order of the stock table
+ * descriptors (ctrl, size and width taken from them). Every entry written 0
  * (4 words), read back, then the whole set read again; the entries step z
  * keeps (fnp6x_dbg_z_keep) are read before and after and must not move.
  *

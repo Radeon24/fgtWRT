@@ -2,10 +2,15 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Applies the fgtwrt settings of /etc/config/fgtwrt that this board
-# supports (/usr/share/fgtwrt/models/<model>.json). Fan: the "default"
-# profile writes nothing; any other profile is undone on stop, on reload
+# supports (/usr/share/fgtwrt/models/<model>.json). Fan: the profile is
+# that of the configuration, else the "default_profile" of the board, else
+# "default"; the "default" profile writes nothing; any other profile is
+# undone on stop, on reload
 # and on error, the chip going back to the values it had before (with the
-# "smartfan" strategy, the table of the chip is rewritten once; the
+# "smartfan" strategy, the table of the chip is rewritten once, with the
+# "points" strategy only the duty cycles of some of its points, on every
+# channel of "pwms", with a guard of the other board sensors when the
+# board has one; the
 # "custom" profile writes the user's three points, on the board sensor or
 # on the calibrated CPU sensor, the latter with a board temperature guard
 # run here). USB
@@ -27,7 +32,13 @@ STOP=90
 USE_PROCD=1
 
 FAN=/usr/sbin/fgtwrt-fan
+FAN_GUARD=/usr/libexec/fgtwrt-fan-guard
+FAN_PLAT=/usr/libexec/fgtwrt-fan-plat
+FAN_RUN=/var/run/fgtwrt
 USB_CONSOLE=/usr/libexec/fgtwrt-usb-console
+# Set by restart and reload: the next start may write the same "points"
+# profile over the running one (fan_start).
+FAN_KEEP=
 GADGET_PRESETS=/usr/share/usbgadget
 
 . /lib/functions/fgtwrt.sh
@@ -42,6 +53,185 @@ fan_pwm_path() {
 		return 1
 	}
 	echo "$dir/pwm$n"
+}
+
+# Every channel that takes the profile, one sysfs path per line: the list
+# "pwms" of the capabilities, else the channel "pwm" alone. The channel
+# "pwm" comes first.
+fan_pwm_paths() {
+	local caps="$1" pwm n
+	pwm="$(fan_pwm_path "$caps")" || return 1
+	echo "$pwm"
+	for n in $(jsonfilter -i "$caps" -e '@.fan.pwms[*]'); do
+		case "$n" in
+		''|*[!0-9]*) continue ;;
+		esac
+		[ "${pwm%/*}/pwm$n" = "$pwm" ] || echo "${pwm%/*}/pwm$n"
+	done
+}
+
+# Duty cycles of profile $2 for channel pwm$3: "duty" is either one list
+# for every channel or an object with one list per channel ("pwmN").
+fan_duty() {
+	local d
+	d="$(jsonfilter -i "$1" -e "@.fan.profiles.$2.duty.pwm$3" 2>/dev/null)"
+	[ -n "$d" ] || d="$(jsonfilter -i "$1" -e "@.fan.profiles.$2.duty" 2>/dev/null)"
+	case "$d" in
+	*'{'*) return 0 ;;
+	esac
+	echo "$d"
+}
+
+# Puts the values found before the profile back on every channel; the
+# firmware values (-D) are those of the first channel, except with the
+# "points" strategy, where they hold the table of every channel.
+fan_restore() {
+	local caps="$1" pwm factory first=1
+	rm -f "$FAN_RUN/fan.profile"
+	factory="$(jsonfilter -i "$caps" -e '@.fan.factory')"
+	[ "$(jsonfilter -i "$caps" -e '@.fan.strategy')" = points ] && first=all
+	for pwm in $(fan_pwm_paths "$caps"); do
+		if [ "$first" = all ]; then
+			"$FAN" -p "$pwm" ${factory:+-D "$factory"} -R
+		elif [ "$first" = 1 ]; then
+			"$FAN" -p "$pwm" ${factory:+-D "$factory"} -R
+			first=0
+		else
+			"$FAN" -p "$pwm" -R
+		fi
+	done
+}
+
+# Dynamic plateau of a "points" profile ("plat" object of the profile):
+# points 1 to 3 of every channel follow the board sensors
+# (fgtwrt-fan-plat); point 4 stays as the profile set it. The lowest
+# plateau is "min" of the object, else the lowest duty cycle of the
+# board. A sensor with "limit" only checks its limit, the curve ignores
+# it. The options curve, hyst and interval of the section "fan" replace
+# those of the board. The firmware table of the board ("factory") is the
+# alarm table of the daemon, and the table it leaves when it fails.
+fan_plat() {
+	local caps="$1" profile="$2" min="$3" pwm dir i hw n max opt lim rpm hyst interval curve pmin factory
+	local key="@.fan.profiles.$profile.plat"
+	set --
+	for pwm in $(fan_pwm_paths "$caps"); do
+		set -- "$@" -c "$pwm"
+	done
+	i=0
+	while :; do
+		hw="$(jsonfilter -i "$caps" -e "$key.temps[$i].hwmon")"
+		[ -n "$hw" ] || break
+		n="$(jsonfilter -i "$caps" -e "$key.temps[$i].input")"
+		max="$(jsonfilter -i "$caps" -e "$key.temps[$i].max")"
+		opt="$(jsonfilter -i "$caps" -e "$key.temps[$i].optional")"
+		[ "$opt" = true ] && opt=" optional" || opt=
+		lim="$(jsonfilter -i "$caps" -e "$key.temps[$i].limit")"
+		[ "$lim" = true ] && lim=" limit" || lim=
+		set -- "$@" -t "$hw ${n:-1} $max$opt$lim"
+		i=$((i + 1))
+	done
+	pwm="$(fan_pwm_path "$caps")"
+	dir="${pwm%/*}"
+	for n in $(jsonfilter -i "$caps" -e "$key.fans[*]"); do
+		set -- "$@" -f "$dir/fan${n}_input"
+	done
+	config_get curve fan curve "$(jsonfilter -i "$caps" -e "$key.curve")"
+	config_get hyst fan hyst "$(jsonfilter -i "$caps" -e "$key.hysteresis")"
+	config_get interval fan interval "$(jsonfilter -i "$caps" -e "$key.interval")"
+	rpm="$(jsonfilter -i "$caps" -e "$key.rpm")"
+	pmin="$(jsonfilter -i "$caps" -e "$key.min")"
+	factory="$(jsonfilter -i "$caps" -e '@.fan.factory')"
+	[ -n "$curve" ] || { fan_err "profile '$profile' without a curve"; return 1; }
+	# Profile of a previous run: the profile just written is the new start.
+	rm -f "$FAN_RUN"/plat-pwm*.start "$FAN_RUN"/plat-pwm*.table
+	procd_open_instance plat
+	procd_set_param command "$FAN_PLAT" "$@" -L "$curve" -m "${pmin:-$min}" \
+		${rpm:+-r "$rpm"} ${hyst:+-H "$hyst"} ${interval:+-i "$interval"} \
+		${factory:+-D "$factory"}
+	procd_set_param respawn 3600 10 5
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# Stops the plateau daemon and waits for it (at most 5 s), so that its
+# points are put back before the firmware table (service_stopped).
+fan_plat_stop() {
+	local pid i=0
+	[ -r "$FAN_RUN/plat.pid" ] || return 0
+	read -r pid < "$FAN_RUN/plat.pid"
+	case "$pid" in
+	''|*[!0-9]*) return 0 ;;
+	esac
+	kill -TERM "$pid" 2>/dev/null || return 0
+	while [ -r "$FAN_RUN/plat.pid" ] && [ "$i" -lt 10 ]; do
+		sleep 0.5 2>/dev/null || sleep 1
+		i=$((i + 1))
+	done
+}
+
+# Duty cycles of a "points" profile on every channel, then the plateau
+# daemon when the profile has one, else the guard of the other board
+# sensors when the board has one (fgtwrt-fan-guard).
+fan_points() {
+	local caps="$1" profile="$2" min pwm duty dir i hw n max opt rpm hyst interval temps factory
+	min="$(jsonfilter -i "$caps" -e '@.fan.min_pwm')"
+	[ -n "$min" ] || {
+		logger -t fgtwrt -p daemon.err "fan: profile '$profile' unknown on this board"
+		return 1
+	}
+	set --
+	for pwm in $(fan_pwm_paths "$caps"); do
+		duty="$(fan_duty "$caps" "$profile" "${pwm##*/pwm}")"
+		[ -n "$duty" ] || {
+			logger -t fgtwrt -p daemon.err "fan: profile '$profile' unknown on ${pwm##*/}"
+			return 1
+		}
+		set -- "$@" -c "$pwm $duty"
+	done
+	# Duty cycles of some points of the tables the chip follows by
+	# itself, written once, with the temperatures of some points when the
+	# profile gives them ("temps", one list for every channel); mode left
+	# alone.
+	temps="$(jsonfilter -i "$caps" -e "@.fan.profiles.$profile.temps" 2>/dev/null)"
+	factory="$(jsonfilter -i "$caps" -e '@.fan.factory')"
+	for pwm in $(fan_pwm_paths "$caps"); do
+		"$FAN" -p "$pwm" ${factory:+-D "$factory"} ${temps:+-E "$temps"} -P "$(fan_duty "$caps" "$profile" "${pwm##*/pwm}")" -m "$min" || {
+			fan_restore "$caps"
+			return 1
+		}
+	done
+
+	if [ -n "$(jsonfilter -i "$caps" -e "@.fan.profiles.$profile.plat.curve")" ]; then
+		fan_plat "$caps" "$profile" "$min"
+		return
+	fi
+	hw="$(jsonfilter -i "$caps" -e '@.fan.guard.temps[0].hwmon')"
+	[ -n "$hw" ] || return 0
+	i=0
+	while :; do
+		hw="$(jsonfilter -i "$caps" -e "@.fan.guard.temps[$i].hwmon")"
+		[ -n "$hw" ] || break
+		n="$(jsonfilter -i "$caps" -e "@.fan.guard.temps[$i].input")"
+		max="$(jsonfilter -i "$caps" -e "@.fan.guard.temps[$i].max")"
+		opt="$(jsonfilter -i "$caps" -e "@.fan.guard.temps[$i].optional")"
+		[ "$opt" = true ] && opt=" optional" || opt=
+		set -- "$@" -t "$hw ${n:-1} $max$opt"
+		i=$((i + 1))
+	done
+	pwm="$(fan_pwm_path "$caps")"
+	dir="${pwm%/*}"
+	for n in $(jsonfilter -i "$caps" -e '@.fan.guard.fans[*]'); do
+		set -- "$@" -f "$dir/fan${n}_input"
+	done
+	rpm="$(jsonfilter -i "$caps" -e '@.fan.guard.rpm')"
+	hyst="$(jsonfilter -i "$caps" -e '@.fan.guard.hysteresis')"
+	interval="$(jsonfilter -i "$caps" -e '@.fan.guard.interval')"
+	procd_open_instance guard
+	procd_set_param command "$FAN_GUARD" "$@" -m "$min" \
+		${rpm:+-r "$rpm"} ${hyst:+-H "$hyst"} ${interval:+-i "$interval"}
+	procd_set_param respawn 3600 10 5
+	procd_set_param stderr 1
+	procd_close_instance
 }
 
 fan_temps() {
@@ -126,16 +316,30 @@ fan_custom() {
 
 fan_start() {
 	local caps pwm profile strategy mode target tol curve min crit
-	local n temps fan factory interval duty points
+	local n temps fan factory interval duty points def
 
 	caps="$(fgtwrt_caps_file)" || return 0
 	pwm="$(fan_pwm_path "$caps")" || return 0
-	config_get profile fan profile default
+	# Profile of the board when the configuration names none.
+	def="$(jsonfilter -i "$caps" -e '@.fan.default_profile')"
+	config_get profile fan profile "${def:-default}"
 	factory="$(jsonfilter -i "$caps" -e '@.fan.factory')"
 
+	strategy="$(jsonfilter -i "$caps" -e '@.fan.strategy')"
+
 	# Anything a previous profile left (crash, kill -9, warm reboot when
-	# the firmware values are documented) goes first.
-	"$FAN" -p "$pwm" ${factory:+-D "$factory"} -R
+	# the firmware values are documented) goes first, on every channel.
+	# On restart and reload, the same "points" profile is written over the
+	# running one instead: the chip lowers its output when its temperature
+	# falls, not when its table changes, so a pass through the firmware
+	# table on a warm board would hold the fans high (at point 4 of the
+	# profile) until the board cools down.
+	if [ -n "$FAN_KEEP" ] && [ "$strategy" = points ] && [ "$profile" != default ] &&
+	   [ "$(cat "$FAN_RUN/fan.profile" 2>/dev/null)" = "$profile" ]; then
+		rm -f "$FAN_RUN/fan.profile"
+	else
+		fan_restore "$caps"
+	fi
 
 	[ "$profile" = default ] && return 0
 	case "$profile" in
@@ -145,7 +349,6 @@ fan_start() {
 		;;
 	esac
 
-	strategy="$(jsonfilter -i "$caps" -e '@.fan.strategy')"
 	case "$strategy" in
 	smartfan)
 		# Table followed by the chip itself: written once, the hardware
@@ -160,6 +363,10 @@ fan_start() {
 			return 1
 		}
 		"$FAN" -p "$pwm" ${factory:+-D "$factory"} -S "$points"
+		;;
+	points)
+		fan_points "$caps" "$profile" || return 1
+		mkdir -p "$FAN_RUN" && echo "$profile" > "$FAN_RUN/fan.profile"
 		;;
 	cruise)
 		mode="$(jsonfilter -i "$caps" -e '@.fan.auto_mode')"
@@ -339,17 +546,31 @@ start_service() {
 	usb_start
 }
 
+stop_service() {
+	fan_plat_stop
+}
+
 service_stopped() {
-	local caps pwm factory
+	local caps
+	# restart, reload: the start that follows decides (fan_start).
+	[ -z "$FAN_KEEP" ] || return 0
 	caps="$(fgtwrt_caps_file)" || return 0
-	pwm="$(fan_pwm_path "$caps")" || return 0
-	factory="$(jsonfilter -i "$caps" -e '@.fan.factory')"
-	"$FAN" -p "$pwm" ${factory:+-D "$factory"} -R
+	fan_pwm_path "$caps" > /dev/null || return 0
+	fan_restore "$caps"
 }
 
 reload_service() {
+	FAN_KEEP=1
 	stop
 	start
+}
+
+restart() {
+	FAN_KEEP=1
+	trap '' TERM
+	stop "$@"
+	trap - TERM
+	start "$@"
 }
 
 service_triggers() {

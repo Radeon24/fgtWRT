@@ -8,9 +8,14 @@
  *   FNP_NP            its state type; members dev (struct device *) and
  *                     napi_dev (struct net_device *, receive buffers)
  *   FNP_RING          its ring type; members size, head, tail, desc, wb,
- *                     skb (struct sk_buff **), buf (dma_addr_t *) and, on a
- *                     transmit ring, blen (u32 *, mapped length, 0: none)
+ *                     skb (struct sk_buff **), buf (dma_addr_t *) and blen
+ *                     (u32 *, mapped length, 0: none)
  *   FNP_RX_BUF        receive buffer length
+ *   FNP_RX_LEN        optional: length of the next receive buffer, read at
+ *                     each refill (default FNP_RX_BUF); recorded in blen[],
+ *                     fnp_hw_rxd_fill reads it there
+ *   FNP_RX_GFP        optional: zone flags added to the receive buffer
+ *                     allocation (default 0, GFP_ATOMIC alone)
  *   FNP_TXD_CTX       type of the per-frame context of fnp_hw_txd_fill
  *   fnp_hw_rxd_fill(np, r, i, dma)            receive descriptor i, its
  *                     write-back cleared, for the buffer at dma
@@ -30,6 +35,10 @@
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
 
+#ifndef FNP_RX_GFP
+#define FNP_RX_GFP		0
+#endif
+
 /* free entries of a ring, one always kept empty */
 static inline unsigned int fnp_ring_room(const FNP_RING *r)
 {
@@ -38,8 +47,8 @@ static inline unsigned int fnp_ring_room(const FNP_RING *r)
 
 /*
  * Memory of a ring (device managed): <desc_len> bytes of descriptors,
- * <wb_len> of write-back, the skb and buffer address of each entry and, on
- * a transmit ring, the mapped length of each entry.
+ * <wb_len> of write-back, the skb, buffer address and mapped length of
+ * each entry.
  */
 static inline int fnp_ring_mem(FNP_NP *np, FNP_RING *r, bool tx, size_t desc_len, size_t wb_len)
 {
@@ -49,30 +58,39 @@ static inline int fnp_ring_mem(FNP_NP *np, FNP_RING *r, bool tx, size_t desc_len
 	r->wb = dmam_alloc_coherent(np->dev, wb_len, &r->wb_dma, GFP_KERNEL);
 	r->skb = devm_kcalloc(np->dev, size, sizeof(*r->skb), GFP_KERNEL);
 	r->buf = devm_kcalloc(np->dev, size, sizeof(*r->buf), GFP_KERNEL);
-	if (tx)
-		r->blen = devm_kcalloc(np->dev, size, sizeof(*r->blen), GFP_KERNEL);
-	if (!r->desc || !r->wb || !r->skb || !r->buf || (tx && !r->blen))
+	r->blen = devm_kcalloc(np->dev, size, sizeof(*r->blen), GFP_KERNEL);
+	if (!r->desc || !r->wb || !r->skb || !r->buf || !r->blen)
 		return -ENOMEM;
 	return 0;
 }
 
+/*
+ * Length of the next receive buffer: FNP_RX_LEN when the driver chooses it
+ * per buffer (blen[] records it for the unmap and the length check), else
+ * the fixed FNP_RX_BUF.
+ */
+#ifndef FNP_RX_LEN
+#define FNP_RX_LEN		FNP_RX_BUF
+#endif
+
 /* one receive buffer at the tail of a ring, the doorbell left to the caller */
 static inline int fnp_rx_fill_one(FNP_NP *np, FNP_RING *r)
 {
-	unsigned int i = r->tail;
+	unsigned int i = r->tail, len = FNP_RX_LEN;
 	struct sk_buff *skb;
 	dma_addr_t dma;
 
-	skb = netdev_alloc_skb(np->napi_dev, FNP_RX_BUF);
+	skb = __netdev_alloc_skb(np->napi_dev, len, GFP_ATOMIC | FNP_RX_GFP);
 	if (!skb)
 		return -ENOMEM;
-	dma = dma_map_single(np->dev, skb->data, FNP_RX_BUF, DMA_FROM_DEVICE);
+	dma = dma_map_single(np->dev, skb->data, len, DMA_FROM_DEVICE);
 	if (dma_mapping_error(np->dev, dma)) {
 		dev_kfree_skb_any(skb);
 		return -ENOMEM;
 	}
 	r->skb[i] = skb;
 	r->buf[i] = dma;
+	r->blen[i] = len;
 	fnp_hw_rxd_fill(np, r, i, dma);
 	r->tail = (i + 1) % r->size;
 	return 0;

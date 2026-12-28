@@ -1,0 +1,192 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: net: bound the input backlog and gro_cells queues in bytes
+
+netdev_max_backlog counts entries. A GRO aggregate is one entry that
+chains every buffer it merged (up to 64 for UDP, 65536/len for TCP with
+fraglist GRO), so a CPU that cannot keep up may hold tens of times the
+limit in receive buffers, enough to run a small board out of memory.
+
+Count the truesize of the skbs in each CPU's input_pkt_queue and in
+each gro_cells queue, and refuse an skb that would take the sum above
+net.core.netdev_max_backlog_bytes, as the entry limit refuses it. An
+skb larger than the bound still enters an empty queue. The input queue
+counter changes under the queue lock only: added at enqueue, cleared
+when process_backlog moves the queue, reduced by flush_backlog, cleared
+once a dead CPU's queue is drained. The default keeps the worst case to
+a quarter of the RAM; 0 removes the bound.
+
+---
+diff --git a/include/net/hotdata.h b/include/net/hotdata.h
+--- a/include/net/hotdata.h
++++ b/include/net/hotdata.h
+@@ -47,6 +47,7 @@ struct net_hotdata {
+ 	int			sysctl_max_skb_frags;
+ 	int			sysctl_skb_defer_max;
+ 	int			sysctl_mem_pcpu_rsv;
++	int			max_backlog_bytes;
+ };
+ 
+ #define inet_ehash_secret	net_hotdata.tcp_protocol.secret
+diff --git a/net/core/dev.c b/net/core/dev.c
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -228,6 +228,14 @@ static bool use_backlog_threads(void)
+ 
+ #endif
+ 
++/*
++ * Sum of the truesize of the skbs in the input_pkt_queue of each CPU,
++ * changed under the lock of that queue only. A GRO aggregate counts every
++ * buffer it chains, so netdev_max_backlog_bytes bounds the memory the
++ * queue holds whatever the number of buffers per entry (0: no bound).
++ */
++static DEFINE_PER_CPU(unsigned int, backlog_bytes);
++
+ static inline void backlog_lock_irq_save(struct softnet_data *sd,
+ 					 unsigned long *flags)
+ {
+@@ -5301,8 +5309,8 @@ static int enqueue_to_backlog(struct sk_buff *skb, int cpu,
+ {
+ 	enum skb_drop_reason reason;
+ 	struct softnet_data *sd;
++	unsigned int qlen, *bytes, max_bytes;
+ 	unsigned long flags;
+-	unsigned int qlen;
+ 	int max_backlog;
+ 	u32 tail;
+ 
+@@ -5312,14 +5320,19 @@ static int enqueue_to_backlog(struct sk_buff *skb, int cpu,
+ 
+ 	reason = SKB_DROP_REASON_CPU_BACKLOG;
+ 	sd = &per_cpu(softnet_data, cpu);
++	bytes = per_cpu_ptr(&backlog_bytes, cpu);
+ 
+ 	qlen = skb_queue_len_lockless(&sd->input_pkt_queue);
+ 	max_backlog = READ_ONCE(net_hotdata.max_backlog);
+-	if (unlikely(qlen > max_backlog))
++	max_bytes = READ_ONCE(net_hotdata.max_backlog_bytes) ?: UINT_MAX;
++	if (unlikely(qlen > max_backlog ||
++		     READ_ONCE(*bytes) > max_bytes - min(skb->truesize, max_bytes)))
+ 		goto cpu_backlog_drop;
+ 	backlog_lock_irq_save(sd, &flags);
+ 	qlen = skb_queue_len(&sd->input_pkt_queue);
+-	if (qlen <= max_backlog && !skb_flow_limit(skb, qlen)) {
++	if (qlen <= max_backlog &&
++	    *bytes <= max_bytes - min(skb->truesize, max_bytes) &&
++	    !skb_flow_limit(skb, qlen)) {
+ 		if (!qlen) {
+ 			/* Schedule NAPI for backlog device. We can use
+ 			 * non atomic operation as we own the queue lock.
+@@ -5329,6 +5342,7 @@ static int enqueue_to_backlog(struct sk_buff *skb, int cpu,
+ 				napi_schedule_rps(sd);
+ 		}
+ 		__skb_queue_tail(&sd->input_pkt_queue, skb);
++		WRITE_ONCE(*bytes, *bytes + skb->truesize);
+ 		tail = rps_input_queue_tail_incr(sd);
+ 		backlog_unlock_irq_restore(sd, &flags);
+ 
+@@ -6438,6 +6452,7 @@ static void flush_backlog(struct work_struct *work)
+ 	skb_queue_walk_safe(&sd->input_pkt_queue, skb, tmp) {
+ 		if (READ_ONCE(skb->dev->reg_state) == NETREG_UNREGISTERING) {
+ 			__skb_unlink(skb, &sd->input_pkt_queue);
++			__this_cpu_sub(backlog_bytes, skb->truesize);
+ 			__skb_queue_tail(&list, skb);
+ 			rps_input_queue_head_incr(sd);
+ 		}
+@@ -6625,6 +6640,7 @@ static int process_backlog(struct napi_struct *napi, int quota)
+ 			local_lock_nested_bh(&softnet_data.process_queue_bh_lock);
+ 			skb_queue_splice_tail_init(&sd->input_pkt_queue,
+ 						   &sd->process_queue);
++			__this_cpu_write(backlog_bytes, 0);
+ 			local_unlock_nested_bh(&softnet_data.process_queue_bh_lock);
+ 		}
+ 		backlog_unlock_irq_enable(sd);
+@@ -12697,6 +12713,7 @@ static int dev_cpu_dead(unsigned int oldcpu)
+ 		netif_rx(skb);
+ 		rps_input_queue_head_incr(oldsd);
+ 	}
++	per_cpu(backlog_bytes, oldcpu) = 0;
+ 
+ 	return 0;
+ }
+@@ -13177,6 +13194,15 @@ static int __init net_dev_init(void)
+ 	if (!flush_backlogs_fallback)
+ 		goto out;
+ 
++	/*
++	 * Default byte bound: at most a quarter of the RAM over all CPUs for
++	 * the input queues, the process queues they are moved to and the
++	 * gro_cells queues, a buffer holding up to 1.5 times its truesize.
++	 */
++	net_hotdata.max_backlog_bytes =
++		min_t(u64, div_u64((u64)totalram_pages() << PAGE_SHIFT,
++				   18 * num_possible_cpus()), INT_MAX);
++
+ 	for_each_possible_cpu(i) {
+ 		struct softnet_data *sd = &per_cpu(softnet_data, i);
+ 
+diff --git a/net/core/gro_cells.c b/net/core/gro_cells.c
+--- a/net/core/gro_cells.c
++++ b/net/core/gro_cells.c
+@@ -9,6 +9,7 @@ struct gro_cell {
+ 	struct sk_buff_head	napi_skbs;
+ 	struct napi_struct	napi;
+ 	local_lock_t		bh_lock;
++	unsigned int		bytes;	/* truesize of napi_skbs */
+ };
+ 
+ int gro_cells_receive(struct gro_cells *gcells, struct sk_buff *skb)
+@@ -16,6 +17,7 @@ int gro_cells_receive(struct gro_cells *gcells, struct sk_buff *skb)
+ 	struct net_device *dev = skb->dev;
+ 	bool have_bh_lock = false;
+ 	struct gro_cell *cell;
++	unsigned int max_bytes;
+ 	int res;
+ 
+ 	rcu_read_lock();
+@@ -33,7 +35,9 @@ int gro_cells_receive(struct gro_cells *gcells, struct sk_buff *skb)
+ 	have_bh_lock = true;
+ 	cell = this_cpu_ptr(gcells->cells);
+ 
+-	if (skb_queue_len(&cell->napi_skbs) > READ_ONCE(net_hotdata.max_backlog)) {
++	max_bytes = READ_ONCE(net_hotdata.max_backlog_bytes) ?: UINT_MAX;
++	if (skb_queue_len(&cell->napi_skbs) > READ_ONCE(net_hotdata.max_backlog) ||
++	    cell->bytes > max_bytes - min(skb->truesize, max_bytes)) {
+ drop:
+ 		dev_core_stats_rx_dropped_inc(dev);
+ 		kfree_skb(skb);
+@@ -42,6 +46,7 @@ drop:
+ 	}
+ 
+ 	__skb_queue_tail(&cell->napi_skbs, skb);
++	cell->bytes += skb->truesize;
+ 	if (skb_queue_len(&cell->napi_skbs) == 1)
+ 		napi_schedule(&cell->napi);
+ 
+@@ -65,6 +70,8 @@ static int gro_cell_poll(struct napi_struct *napi, int budget)
+ 	while (work_done < budget) {
+ 		__local_lock_nested_bh(&cell->bh_lock);
+ 		skb = __skb_dequeue(&cell->napi_skbs);
++		if (skb)
++			cell->bytes -= skb->truesize;
+ 		__local_unlock_nested_bh(&cell->bh_lock);
+ 		if (!skb)
+ 			break;
+diff --git a/net/core/sysctl_net_core.c b/net/core/sysctl_net_core.c
+--- a/net/core/sysctl_net_core.c
++++ b/net/core/sysctl_net_core.c
+@@ -429,6 +429,14 @@ static struct ctl_table net_core_table[] = {
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec
+ 	},
++	{
++		.procname	= "netdev_max_backlog_bytes",
++		.data		= &net_hotdata.max_backlog_bytes,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
+ 	{
+ 		.procname	= "netdev_rss_key",
+ 		.data		= &netdev_rss_key,

@@ -1,0 +1,55 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] xfrm: set encapsulation after the tunnel size check of offloaded GSO
+
+With an offload type (esp4_offload, esp6_offload) loaded, xfrm_output()
+keeps a GSO packet for ESP GSO and sets skb->encapsulation before the
+outer mode runs. xfrm4_tunnel_check_size() and xfrm6_tunnel_check_size()
+then call skb_gso_validate_network_len() on a packet marked encapsulated
+whose inner headers are not set yet: skb_gso_transport_seglen() takes
+inner_transport_header - transport_header, with inner_transport_header
+still 0, and gets gso_size minus the offset of the network header in
+the head, in unsigned arithmetic. A GRO aggregate of small UDP
+datagrams (gso_size below that offset) is refused with a bogus
+"fragmentation needed", and larger aggregates are measured short.
+
+Set skb->encapsulation in xfrm_output_one() right before the offload
+encap, once the outer mode has run, as the software path already does
+for its own reset. The size check then measures the packet as it is,
+like xfrm_dev_offload_ok() did just before. The software GSO path of a
+packet from a tunnel (inner_protocol set) keeps the flag set before
+segmentation as before. The final state of the skb is unchanged.
+
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+ net/xfrm/xfrm_output.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+--- a/net/xfrm/xfrm_output.c
++++ b/net/xfrm/xfrm_output.c
+@@ -547,6 +547,10 @@ static int xfrm_output_one(struct sk_buff *skb, int err)
+ 		}
+ 
+ 		if (xfrm_offload(skb)) {
++			/* Only now: the size check of the outer mode must
++			 * measure the packet before its inner headers are set.
++			 */
++			skb->encapsulation = 1;
+ 			x->type_offload->encap(x, skb);
+ 		} else {
+ 			/* Inner headers are invalid now. */
+@@ -798,11 +802,12 @@ int xfrm_output(struct sock *sk, struct sk_buff *skb)
+ 		xfrm_state_hold(x);
+ 
+ 		xfrm_get_inner_ipproto(skb, x);
+-		skb->encapsulation = 1;
+ 
+ 		if (skb_is_gso(skb)) {
+-			if (skb->inner_protocol && x->props.mode == XFRM_MODE_TUNNEL)
++			if (skb->inner_protocol && x->props.mode == XFRM_MODE_TUNNEL) {
++				skb->encapsulation = 1;
+ 				return xfrm_output_gso(net, sk, skb);
++			}
+ 
+ 			skb_shinfo(skb)->gso_type |= SKB_GSO_ESP;
+ 			goto out;

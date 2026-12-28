@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fgtwrt-base
-PKG_RELEASE:=9
+PKG_RELEASE:=14
 
 PKG_LICENSE:=GPL-2.0-only
 
@@ -52,6 +52,8 @@ define Package/fgtwrt-base/install
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_BIN) ./files/usr/libexec/fgtwrt-usb-console $(1)/usr/libexec/
 	$(INSTALL_BIN) ./files/usr/libexec/fgtwrt-params $(1)/usr/libexec/
+	$(INSTALL_BIN) ./files/usr/libexec/fgtwrt-fan-guard $(1)/usr/libexec/
+	$(INSTALL_BIN) ./files/usr/libexec/fgtwrt-fan-plat $(1)/usr/libexec/
 	$(INSTALL_DIR) $(1)/usr/share/ucode/fgtwrt
 	$(INSTALL_DATA) ./files/usr/share/ucode/fgtwrt/params.uc $(1)/usr/share/ucode/fgtwrt/
 	$(INSTALL_DIR) $(1)/usr/share/fgtwrt/params

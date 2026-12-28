@@ -1,0 +1,55 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] nvmem: refuse a mac-base cell whose base is not unicast
+
+A binary "mac-base" cell gives the base address plus the offset of its
+consumer. When the cell is erased (all ones) or blank (all zeros), the
+base is refused only for offset 0, by of_get_mac_address(): with an
+offset the sum wraps past all ones to a low, valid looking unicast
+address, the same on every board with such a cell, and the
+consumer takes it. Check the base itself in both read helpers of binary
+cells, so that every consumer falls back to its own default (a random
+address, or the address of its conduit for a DSA port).
+Assisted-by: LLM
+Signed-off-by: Radeon24 <Radeon24@users.noreply.github.com>
+---
+ drivers/nvmem/core.c    | 6 ++++--
+ drivers/nvmem/layouts.c | 9 +++++++++
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+--- a/drivers/nvmem/core.c
++++ b/drivers/nvmem/core.c
+@@ -789,12 +789,14 @@
+ 
+ /*
+  * Binary "mac-base" cell of a fixed layout (bindings/nvmem/layouts/fixed-cell.yaml):
+- * the base address plus the offset the consumer gives as cell argument.
++ * the base address plus the offset the consumer gives as cell argument. A
++ * base that is not a unicast address (erased or blank cell, multicast) is
++ * refused, as it would wrap to a valid looking one once the offset is added.
+  */
+ static int nvmem_mac_base_raw_read(void *context, const char *id, int index,
+ 				   unsigned int offset, void *buf, size_t bytes)
+ {
+-	if (bytes != ETH_ALEN)
++	if (bytes != ETH_ALEN || !is_valid_ether_addr(buf))
+ 		return -EINVAL;
+ 
+ 	if (index)
+--- a/drivers/nvmem/layouts.c
++++ b/drivers/nvmem/layouts.c
+@@ -30,6 +30,15 @@
+ 	if (WARN_ON(bytes != ETH_ALEN))
+ 		return -EINVAL;
+ 
++	/*
++	 * An erased or blank cell (all ones, all zeros) or a multicast base
++	 * is refused: with an offset added it would wrap to a valid looking
++	 * unicast address (all ones wrap to a low address), the same on
++	 * every such board.
++	 */
++	if (!is_valid_ether_addr(buf))
++		return -EINVAL;
++
+ 	if (index)
+ 		eth_addr_add(buf, index);
+ 

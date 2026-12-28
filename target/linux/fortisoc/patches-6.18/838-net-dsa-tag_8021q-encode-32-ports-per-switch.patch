@@ -1,0 +1,96 @@
+From: Radeon24 <Radeon24@users.noreply.github.com>
+Subject: [PATCH] net: dsa: tag_8021q: encode 32 ports per switch
+
+The port index of a tag_8021q VID has 4 bits, so a switch with more than
+16 ports aliases port 16 onto port 0. Take the top bit of the switch index
+as a fifth port bit: 4 switches per tree, 32 ports per switch. Ports 0-15
+of switches 0-3 keep their VIDs; the bridge VIDs do not change. Refuse a
+switch out of that range instead of aliasing it.
+
+---
+--- a/net/dsa/tag_8021q.c
++++ b/net/dsa/tag_8021q.c
+@@ -16,23 +16,25 @@
+  * ETH_P_DSA_8021Q):
+  *
+  * | 11  | 10  |  9  |  8  |  7  |  6  |  5  |  4  |  3  |  2  |  1  |  0  |
+- * +-----------+-----+-----------------+-----------+-----------------------+
+- * |    RSV    | VBID|    SWITCH_ID    |   VBID    |          PORT         |
+- * +-----------+-----+-----------------+-----------+-----------------------+
++ * +-----------+-----+-----+-----------+-----------+-----------------------+
++ * |    RSV    | VBID|PORT4| SWITCH_ID |   VBID    |      PORT[3:0]        |
++ * +-----------+-----+-----+-----------+-----------+-----------------------+
+  *
+  * RSV - VID[11:10]:
+  *	Reserved. Must be set to 3 (0b11).
+  *
+- * SWITCH_ID - VID[8:6]:
+- *	Index of switch within DSA tree. Must be between 0 and 7.
++ * SWITCH_ID - VID[7:6]:
++ *	Index of switch within DSA tree. Must be between 0 and 3.
+  *
+  * VBID - { VID[9], VID[5:4] }:
+  *	Virtual bridge ID. If between 1 and 7, packet targets the broadcast
+  *	domain of a bridge. If transmitted as zero, packet targets a single
+  *	port.
+  *
+- * PORT - VID[3:0]:
+- *	Index of switch port. Must be between 0 and 15.
++ * PORT - { VID[8], VID[3:0] }:
++ *	Index of switch port. Must be between 0 and 31. Bit 8 was the top bit
++ *	of SWITCH_ID: ports 0-15 of switches 0-3 keep the VIDs of the 3-bit
++ *	SWITCH_ID layout.
+  */
+ 
+ #define DSA_8021Q_RSV_VAL		3
+@@ -42,7 +44,8 @@
+ 							       DSA_8021Q_RSV_MASK)
+ 
+ #define DSA_8021Q_SWITCH_ID_SHIFT	6
+-#define DSA_8021Q_SWITCH_ID_MASK	GENMASK(8, 6)
++#define DSA_8021Q_SWITCH_ID_MASK	GENMASK(7, 6)
++#define DSA_8021Q_MAX_SWITCHES		4
+ #define DSA_8021Q_SWITCH_ID(x)		(((x) << DSA_8021Q_SWITCH_ID_SHIFT) & \
+ 						 DSA_8021Q_SWITCH_ID_MASK)
+ 
+@@ -60,8 +63,13 @@
+ 
+ #define DSA_8021Q_PORT_SHIFT		0
+ #define DSA_8021Q_PORT_MASK		GENMASK(3, 0)
+-#define DSA_8021Q_PORT(x)		(((x) << DSA_8021Q_PORT_SHIFT) & \
+-						 DSA_8021Q_PORT_MASK)
++#define DSA_8021Q_PORT_HI_SHIFT		8
++#define DSA_8021Q_PORT_HI_MASK		GENMASK(8, 8)
++#define DSA_8021Q_PORT(x)		((((x) << DSA_8021Q_PORT_SHIFT) & \
++						  DSA_8021Q_PORT_MASK) | \
++					 ((((x) >> 4) << DSA_8021Q_PORT_HI_SHIFT) & \
++						  DSA_8021Q_PORT_HI_MASK))
++#define DSA_8021Q_MAX_PORTS		32
+ 
+ struct dsa_tag_8021q_vlan {
+ 	struct list_head list;
+@@ -106,7 +114,8 @@
+ /* Returns the decoded port ID from the RX VID. */
+ int dsa_8021q_rx_source_port(u16 vid)
+ {
+-	return (vid & DSA_8021Q_PORT_MASK) >> DSA_8021Q_PORT_SHIFT;
++	return ((vid & DSA_8021Q_PORT_MASK) >> DSA_8021Q_PORT_SHIFT) |
++	       (((vid & DSA_8021Q_PORT_HI_MASK) >> DSA_8021Q_PORT_HI_SHIFT) << 4);
+ }
+ EXPORT_SYMBOL_GPL(dsa_8021q_rx_source_port);
+ 
+@@ -420,6 +429,14 @@
+ 	struct dsa_8021q_context *ctx;
+ 	int err;
+ 
++	/* the VID holds 2 bits of switch index and 5 bits of port index */
++	if (ds->index >= DSA_8021Q_MAX_SWITCHES ||
++	    ds->num_ports > DSA_8021Q_MAX_PORTS) {
++		dev_err(ds->dev, "tag_8021q: switch %u or %u ports out of range\n",
++			ds->index, ds->num_ports);
++		return -ERANGE;
++	}
++
+ 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+ 	if (!ctx)
+ 		return -ENOMEM;

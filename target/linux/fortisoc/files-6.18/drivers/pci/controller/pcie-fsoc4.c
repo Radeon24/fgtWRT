@@ -43,10 +43,25 @@
  * The root port does not show a standard header: its vendor and device,
  * class, header type, prefetchable window type and capability pointer
  * read back wrong and are replaced here by those of a PCI to PCI bridge
- * (1a29:5334, as FortiOS shows it) with a 64-bit prefetchable window and
- * no capability list. Its BARs and expansion ROM are hidden
- * from the PCI core by default (rc_bars=0): what they decode is not known.
- * Root port writes are done as whole dwords (read, merge, write).
+ * (1a29:5334, as FortiOS shows it) with a 64-bit prefetchable window. Its
+ * BARs and expansion ROM are hidden from the PCI core by default
+ * (rc_bars=0): what they decode is not known. Root port writes are done as
+ * whole dwords (read, merge, write).
+ *
+ * Its own capability list is not used either. By default (rc_exp=1) the
+ * PCI core is shown a PCI Express capability of a root port at 0x40,
+ * emulated here, and an empty extended configuration space (all zeros from
+ * 0x100 on), as pci-bridge-emul does for the root ports it emulates
+ * (pci_bridge_emul_init(), pci_bridge_emul_conf_read()). Without it the
+ * PCI core takes the root port for a conventional PCI to PCI bridge and
+ * gives the bus behind it no extended configuration space
+ * (pci_bridge_child_ext_cfg_accessible()), so that the extended
+ * capabilities of the link side (the vendor-specific one of a switch
+ * among them) cannot be found. The emulated capability reports a
+ * 128-byte payload, no link capability and no slot; it is read only:
+ * writes to it, and any root port write from 0x100 on, are dropped and
+ * never reach the root port engine, which is never read there either.
+ * rc_exp=0 keeps the conventional bridge (no capability list).
  *
  * Root port engine, as the stock firmware drives it: the control
  * is written as a word (a byte store is never made there), and its byte
@@ -290,6 +305,10 @@ static unsigned int link_ms = 1000;
 module_param(link_ms, uint, 0444);
 MODULE_PARM_DESC(link_ms, "time given to the link to reach L0, in ms (default 1000)");
 
+static bool rc_exp = true;
+module_param(rc_exp, bool, 0444);
+MODULE_PARM_DESC(rc_exp, "show the root port as a PCI Express root port: emulated capability at 0x40, empty extended configuration space (default Y); N: a conventional PCI to PCI bridge, the bus behind it without extended configuration space");
+
 struct fsoc4_pcie {
 	struct device *dev;
 	void __iomem *port;	/* register block ("csr") */
@@ -327,6 +346,10 @@ static const struct fsoc4_hdr_fix fsoc4_rc_fix[] = {
 	{ PCI_PREF_MEMORY_BASE, 0x000f000f, 0x00010001 },
 	{ PCI_CAPABILITY_LIST, 0x000000ff, 0 },
 };
+
+/* Emulated PCI Express capability of the root port (rc_exp=1) */
+#define RC_EXP_CAP		0x40
+#define RC_EXP_CAP_SIZE		(PCI_EXP_SLTSTA2 + 2)	/* version 2, up to the slot status 2 */
 
 /* Byte enables, shift and mask of an access of @size bytes at @where. */
 static int fsoc4_lanes(int where, int size, u32 *be, u32 *shift, u32 *mask)
@@ -372,7 +395,34 @@ static u32 fsoc4_rc_fixup(int where, u32 v)
 		if (fsoc4_rc_fix[i].where == where)
 			v = (v & ~fsoc4_rc_fix[i].mask) |
 			    (fsoc4_rc_fix[i].val & fsoc4_rc_fix[i].mask);
+	if (rc_exp && where == PCI_COMMAND)
+		v |= (u32)PCI_STATUS_CAP_LIST << 16;
+	if (rc_exp && where == PCI_CAPABILITY_LIST)
+		v = (v & ~0xffU) | RC_EXP_CAP;
 	return v;
+}
+
+/*
+ * Root port registers answered here, never through the root port engine:
+ * the extended configuration space (always) and the emulated PCI Express
+ * capability (rc_exp=1).
+ */
+static bool fsoc4_rc_emulated(int where)
+{
+	where &= 0xffc;
+	return where >= PCI_CFG_SPACE_SIZE ||
+	       (rc_exp && where >= RC_EXP_CAP &&
+		where < RC_EXP_CAP + RC_EXP_CAP_SIZE);
+}
+
+/* A dword of those: the capability header, every other one reads zero. */
+static u32 fsoc4_rc_emul_read(int where)
+{
+	if ((where & 0xffc) != RC_EXP_CAP)
+		return 0;
+	return PCI_CAP_ID_EXP |
+	       (u32)(FIELD_PREP(PCI_EXP_FLAGS_VERS, 2) |
+		     FIELD_PREP(PCI_EXP_FLAGS_TYPE, PCI_EXP_TYPE_ROOT_PORT)) << 16;
 }
 
 /*
@@ -568,7 +618,9 @@ static int fsoc4_pcie_read(struct pci_bus *bus, unsigned int devfn, int where,
 	if (fsoc4_lanes(where, size, &be, &shift, &mask))
 		return PCIBIOS_BAD_REGISTER_NUMBER;
 
-	if (pci_is_root_bus(bus)) {
+	if (pci_is_root_bus(bus) && fsoc4_rc_emulated(where)) {
+		v = fsoc4_rc_emul_read(where);
+	} else if (pci_is_root_bus(bus)) {
 		u32 raw = fsoc4_rc_read32(p, where);
 
 		v = fsoc4_rc_fixup(where, raw);
@@ -607,7 +659,7 @@ static int fsoc4_pcie_write(struct pci_bus *bus, unsigned int devfn, int where,
 		return PCIBIOS_BAD_REGISTER_NUMBER;
 
 	if (pci_is_root_bus(bus)) {
-		if (fsoc4_rc_hidden(where))
+		if (fsoc4_rc_hidden(where) || fsoc4_rc_emulated(where))
 			return PCIBIOS_SUCCESSFUL;
 		v = (val & mask) << shift;
 		if (size != 4)

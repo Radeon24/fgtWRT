@@ -47,6 +47,17 @@
  *              system controller, logged (default N)
  *   txd_stock    two more control fields in each transmit descriptor, as the
  *              stock firmware sets them (default N)
+ *   txd_prio, txd_prio_renew, txd_qwait  the same fields of each transmit
+ *              descriptor one by one: prio (0 to 7), prio_renew, spo_qwait
+ *              (default 0/N/N: none set)
+ *   txd_prio_mbps, txd_prio_burst  per port, the frames of the host under
+ *              that rate (Mbit/s on the wire) with prio 1 and spo_qwait,
+ *              above it with neither; burst in bytes (default 0: off, the
+ *              four settings above as they are; 32768)
+ *   txd_prio_small  with txd_prio_mbps, the frames of at most that many
+ *              bytes on the wire take a bucket of their own, a quarter of
+ *              the rate and of the burst (default 256; 0: one bucket);
+ *              the three writable at run time
  *   phy_qsgmii_diag  read the QSGMII-side page of the quad PHY (page 4,
  *              registers 0 and 1) at probe and on each lan link change
  *              (default N)
@@ -95,7 +106,7 @@
  *   leds       front port LEDs: stock values at probe and LED class devices
  *              (default Y; N: no LED register written, no LED device)
  *   level      debug build: fixed at level ANY (np6xlite-dbg.h); the
- *              levels, lowest first: STOCK, PKEY, ZERO, PLIF, XPX, HOSTFWD;
+ *              levels, lowest first: STOCK, PKEY, ZERO, PLIF, XPX, HOSTFWD, VS..IVR;
  *              HOSTFWD is XPX plus srctgtact[64..68] fwd_tgtp 1 through step r only and
  *              the reads of npdbg_miss; XPX is
  *              PLIF plus xgmii/xpx_vlan 0x16fc0 through step v only; STOCK opens the grey zones
@@ -239,7 +250,8 @@
  * a LED device are ever changed afterwards; r18 never.
  * r16/r17 are put back at open when the PHY lost them. leds=0: no write,
  * no LED device (as before). ethtool reports the speed and duplex of the
- * link (page 0 r17 of the PHY, read at link up), for link_10/100/1000.
+ * link (page 0 r17 of a Marvell PHY, the clause 22 registers of another
+ * one, read at link up), for link_10/100/1000.
  *
  * Register layout and helpers: np6xlite-hw.h. Established by observation
  * for interoperability.
@@ -270,10 +282,12 @@
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/brcmphy.h>
 #include <linux/mii.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
+#include <linux/prefetch.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/platform_device.h>
@@ -298,10 +312,13 @@
 #include <net/route.h>
 #include <linux/tc_act/tc_csum.h>
 #include <net/switchdev.h>
+#include <net/dsa.h>		/* netdev_uses_dsa: flow hash of the frames of a DSA conduit */
 #include <net/neighbour.h>
 #include <net/pkt_cls.h>
 #include <net/netlink.h>
 #include <net/rtnetlink.h>
+#include <net/netdev_rx_queue.h>	/* rps_map of a receive queue (rx_dec_spread) */
+#include <net/rps.h>		/* struct rps_map (rx_dec_spread) */
 
 #include <net/bonding.h>
 #ifdef CONFIG_XFRM
@@ -326,6 +343,9 @@ static unsigned int ft_mtu_max;
 #define NP6X_FT_MTU_MAX		READ_ONCE(ft_mtu_max)
 #include "np6xlite-hw.h"
 #include "np6xlite-dbg.h"
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+#include "np6xlite-xdiag.h"
+#endif
 #include "np6xlite-ipsec.h"
 #include "np6xlite-devlink.h"
 #include "../npcommon/npcommon.h"
@@ -449,6 +469,44 @@ static NP6X_PARAM_RO bool serdes_init = true;
 np6x_param(serdes_init, bool, 0444);
 np6x_param_desc(serdes_init, "bring the SERDES up (boot loader's short sequence) when it is down (default N: give up with -ENODEV; the test setup sets 1)");
 
+/*
+ * Board with a link to an external switch (sw_mac): set up its two 10G
+ * lanes at probe, after the SERDES (fnp6x_xaui_init). A module parameter
+ * in every build (no debug build needed): read once at probe.
+ */
+static unsigned int xaui_init;	/* 0: the one of the board (probe) */
+module_param(xaui_init, uint, 0444);
+MODULE_PARM_DESC(xaui_init, "board with a link to an external switch only (100F), at probe, after the SERDES: bit 0 the 10G transmit control of MAC ports 2-9 and the uplink interface (MAC port 2), bit 1 the USXGMII lane words, group words and soft reset of groups 0 and 1, bit 2 their FEC word, bit 3 their indirect USXGMII register operations, with bit 4 a command word with bit 31 set and bit 30 = op, with bit 5 a 64-bit command store (not both); each direct write verified; before them, on the MAC ports of xaui_macs, first bit 10 rx_tag with bits 0x40024000 cleared, bit 7 que_ctrl 0x2b292723, bit 8 bits 11:0 of bctrl and bctrlx = 0x100, then bit 6 receive control, transmit control and receive frame lengths (each read back and told); bit 9 lane words 0x00010001 instead of 1; after them, bit 11 the physical trunk prefill (0x6900-0x6978 = 0xc0007000, 0x6980-0x69f8 = 0), then bit 12 the ctrl word of physical trunk 0 (0x6980 = 0x80000200: MAC ports 2 and 6); bit 13 rx_tag of the MAC ports of xaui_macs = 0x40090000 | xaui_tag instead of bit 10; bit 14 trunk 0 in the stock order after the prefill (otrunk_prt2lnk entries 0 and 1 = MAC ports 2 and 6, their rx_tag port tag = xaui_tag, mask 0x6900, ctrl 0x6980 = 0x200 then bit 31 set; instead of bit 12); bit 15 output of the uplink LIF to port 18 (the trunk) instead of MAC port 2; bit 16 0x1548 = 0x4400 after stage D; bit 17 open of the uplink: receive control only, the other MAC words as set at probe (default 0: the value of the board, 0x37fdf on the 100F, none elsewhere; any other value replaces it)");
+
+/* MAC ports (bit = port) of the words of xaui_init bits 6-8, 10 and 13, within ports 2-9 */
+static unsigned int xaui_tag = NP6X_XAUI_TAG_DEF;
+module_param(xaui_tag, uint, 0444);
+MODULE_PARM_DESC(xaui_tag, "with xaui_init bits 13 and 14: port tag (rx_tag bits 11:0, the LIF the frames of the port are delivered to) of the MAC ports of the link; 0 = the tag cleared, frames delivered to LIF 0 (default 0x30: the LIF of the uplink interface; 0 and 0x30 only, any other value stops xaui_init)");
+static unsigned int xaui_macs = NP6X_XAUI_MACS_DEF;
+module_param(xaui_macs, uint, 0444);
+MODULE_PARM_DESC(xaui_macs, "with xaui_init bits 6-8, 10 and 13: the MAC ports (bit = port, ports 2-9 only, the others ignored) whose MAC words are written (default 0x44: ports 2 and 6)");
+
+/*
+ * Bring-up of the 10G link to the switch (fnp6x_xlink_*): the lane
+ * set-up of xaui_init (bits 0-5) at the first open of the 10G port, once
+ * the switch driver has set its side up (the stock firmware waits for
+ * the switch the same way), then a check of the lock of the lanes with a
+ * bounded number of relaunches: each one a cycle of the common SERDES
+ * block, then the set-up of the 10G groups.
+ */
+static bool xaui_defer = true;
+module_param(xaui_defer, bool, 0444);
+MODULE_PARM_DESC(xaui_defer, "board with a link to an external switch only (100F): the lane set-up of xaui_init (bits 0-5: transmit control of MAC ports 2-9, then the 10G groups) at the first open of the 10G port, after the switch is up (default Y; N: at probe, before the switch, the former order)");
+static bool xaui_check;
+module_param(xaui_check, bool, 0444);
+MODULE_PARM_DESC(xaui_check, "board with a link to an external switch only (100F), trial: carrier of the 10G port from the lock bits of its lanes (block lock, link, no high BER, FEC lock), read at each link poll, with relaunches when they do not lock (default N: carrier on at the open, the lane words only read and shown; these bits have not been seen on a dead link)");
+static unsigned int xaui_retries = 3;
+module_param(xaui_retries, uint, 0644);
+MODULE_PARM_DESC(xaui_retries, "board with a link to an external switch only (100F): relaunches of the 10G link allowed after an open, when asked (ethtool -r of the 10G port, which the switch driver uses when its side of the link does not lock) or, with xaui_check, when the lanes do not lock within 2 s of a set-up; each one a cycle of the common SERDES block (every SERDES lane down for a few ms, those of the mgmt and dmz ports too) then the set-up of the 10G groups, after a full dump of the link words to the log; the budget is back 60 s after the last relaunch (default 3; 0: none; a write takes effect at once)");
+static unsigned int xaui_fault;
+module_param(xaui_fault, uint, 0644);
+MODULE_PARM_DESC(xaui_fault, "test of the lock check: the next n samples of the lanes of the 10G link are taken as not locked, whatever they read (default 0)");
+
 /* the whole PMA/SERDES sequence of the boot loader */
 static NP6X_PARAM_RO unsigned int serdes_full = 2;
 np6x_param(serdes_full, uint, 0444);
@@ -505,6 +563,35 @@ static NP6X_PARAM_RO bool txd_stock;
 np6x_param(txd_stock, bool, 0444);
 np6x_param_desc(txd_stock, "set bit 22 and field 26:24 = 1 in each transmit descriptor, as the stock firmware (default N)");
 
+static NP6X_PARAM_RO unsigned int txd_prio;
+np6x_param(txd_prio, uint, 0444);
+np6x_param_desc(txd_prio, "prio field (26:24 of word 2, 0 to 7) of each transmit descriptor; 0 = none, or 1 with txd_stock (default 0)");
+static NP6X_PARAM_RO bool txd_prio_renew;
+np6x_param(txd_prio_renew, bool, 0444);
+np6x_param_desc(txd_prio_renew, "set prio_renew (bit 27 of word 2) in each transmit descriptor (default N)");
+static NP6X_PARAM_RO bool txd_qwait;
+np6x_param(txd_qwait, bool, 0444);
+np6x_param_desc(txd_qwait, "set spo_qwait (bit 22 of word 2) in each transmit descriptor; also set by txd_stock (default N)");
+/*
+ * Priority of the host frames bounded per port (fnp6x_txp_take): a choice
+ * of this driver, the stock firmware bounds nothing of the kind. Read for
+ * each frame: a new value applies from the next frame.
+ */
+/* writable in every build: taken from the next frame */
+static unsigned int txd_prio_mbps;
+module_param(txd_prio_mbps, uint, 0644);
+MODULE_PARM_DESC(txd_prio_mbps, "per board port, the frames of the host under this rate (Mbit/s on the wire, 1 to 10000, higher taken as 10000) get prio 1 and spo_qwait, those above it neither; txd_stock, txd_prio, txd_prio_renew and txd_qwait are then not used (default 0: off, each descriptor as those four set it)");
+static unsigned int txd_prio_burst = 32768;
+module_param(txd_prio_burst, uint, 0644);
+MODULE_PARM_DESC(txd_prio_burst, "with txd_prio_mbps, the bucket size in bytes on the wire (84 to 16777216, out of range taken as the nearest bound; default 32768)");
+static unsigned int txd_prio_small = 256;
+module_param(txd_prio_small, uint, 0644);
+MODULE_PARM_DESC(txd_prio_small, "with txd_prio_mbps, the frames of at most this many bytes on the wire take a bucket of their own per port, at a quarter of txd_prio_mbps and of txd_prio_burst: a large flow of the host that empties the other bucket leaves them in the fast class (default 256; 0 or under 84: one bucket for every frame)");
+/* writable in every build: taken at the next open of a lan port */
+static unsigned int qx_limit_lan = NP6X_PQ_QX_STOCK;
+module_param(qx_limit_lan, uint, 0644);
+MODULE_PARM_DESC(qx_limit_lan, "with qctlx, qx_limit (xpx_qctlx 18:12) written at the open of a lan MAC port, taken at its next open; the wan port is never written (1 to 0x7f, higher taken as 0x7f; 0: the field as found; default 0x10, as the stock firmware)");
+
 static NP6X_PARAM_RO bool phy_qsgmii_diag;
 np6x_param(phy_qsgmii_diag, bool, 0444);
 np6x_param_desc(phy_qsgmii_diag, "read page 4 (QSGMII side) registers 0-1 of the quad PHY at probe and on lan link changes (default N)");
@@ -529,7 +616,7 @@ np6x_param_desc(htx_tcc, "write the whole htx/tcc table at probe (entries 0, 1..
 
 static NP6X_PARAM_RO bool qctlx = true;
 np6x_param(qctlx, bool, 0444);
-np6x_param_desc(qctlx, "set qx_limit 0x10 in xpx_qctlx of a lan MAC port, as the stock firmware (default Y)");
+np6x_param_desc(qctlx, "set qx_limit in xpx_qctlx of a lan MAC port to qx_limit_lan, 0x10 by default as the stock firmware (default Y)");
 
 static NP6X_PARAM_RO bool lif_act_stock;
 np6x_param(lif_act_stock, bool, 0444);
@@ -576,6 +663,39 @@ np6x_param_desc(rx_pbamax, "receive buffer limit of an opened port, rx_tag 21:12
 static unsigned int rx_buf = NP6X_RX_BUF_JUMBO;	/* (NP6X_RX_BUF_DEF before) */
 module_param(rx_buf, uint, 0444);
 MODULE_PARM_DESC(rx_buf, "length of a host receive buffer, 2048 to 16000, a multiple of 8; largest MTU = min(rx_buf - 92, 1956, or 9194 with jumbo) (default 9216, 2048 before)");
+
+/*
+ * Receive buffers sized by the MTU. The memory a received frame holds is
+ * its buffer, whatever the frame length: skb->truesize of a 9216-byte
+ * buffer is 16640 bytes (a 16 KiB allocation), so a socket queue fills
+ * after a few frames (12 for the default 212992 bytes of an UDP socket,
+ * one for a raw ICMP socket with a small receive buffer) and drops the
+ * next ones. rx_buf_mtu Y (default): while the MTU of every port fits a
+ * buffer of NP6X_RX_BUF_DEF (1956, fnp6x_max_mtu), the buffers handed to
+ * the NP are of that length (a page fragment of 2432 bytes, truesize 2688;
+ * a kmalloc of 4 KiB with rx_low_mem in effect); rx_buf as soon as a port
+ * needs more (jumbo), until no port does. The length is chosen at each
+ * refill and travels in the descriptor: after an MTU change the buffers
+ * already posted keep theirs (up to rxq_size frames above 1956 dropped as
+ * split frames after a raise). N: rx_buf always (before). Read at each
+ * refill: a change applies as the rings turn over.
+ */
+static bool rx_buf_mtu = true;
+module_param(rx_buf_mtu, bool, 0644);
+MODULE_PARM_DESC(rx_buf_mtu, "Y = receive buffers of 2048 bytes while every port MTU is 1956 or less, rx_buf once a port needs more; N = rx_buf always (before) (default Y, applies at the next refills)");
+
+/*
+ * The host queues are given a 32-bit DMA mask (the address width of the NP
+ * is not established beyond it). On a board whose RAM extends above 4 GiB,
+ * a receive buffer allocated there is bounced through swiotlb on every
+ * frame. rx_low_mem Y (default): receive buffers allocated in ZONE_DMA
+ * (below 4 GiB on arm64 without dma-ranges) when the RAM needs more than
+ * 32 bits, so that no bounce takes place; nothing changes on a board whose
+ * RAM is all below 4 GiB. N: allocation as before.
+ */
+static bool rx_low_mem = true;
+module_param(rx_low_mem, bool, 0444);
+MODULE_PARM_DESC(rx_low_mem, "Y = receive buffers in ZONE_DMA when the RAM extends beyond the 32-bit DMA mask (no swiotlb bounce); N = as before (default Y)");
 
 /*
  * jumbo, read at probe, every build (test). 0
@@ -897,7 +1017,16 @@ np6x_param_desc(ft_q_evcap, "C1: a query is posted while fewer replies than this
 
 static NP6X_PARAM_RO unsigned int ft_ins_inflight = 96;
 np6x_param(ft_ins_inflight, uint, 0644);
-np6x_param_desc(ft_ins_inflight, "C6: an insert is posted while fewer entries than this are in flight on the host TX ring, refused (-EBUSY) otherwise as on a full ring (default 96; 0: no bound, as before)");
+np6x_param_desc(ft_ins_inflight, "C6: an insert is posted while fewer entries than this are in flight on the host TX ring (engine commands only with ft_guard_cmds), refused (-EBUSY) otherwise as on a full ring (default 96; 0: no bound, as before)");
+static NP6X_PARAM_RO unsigned int ft_guard_cmds = 1;
+np6x_param(ft_guard_cmds, uint, 0644);
+np6x_param_desc(ft_guard_cmds, "1 (default): the in-flight bounds of the engine commands (inserts, deletes, queries) count the commands on the host TX ring; 0: every entry, frames included, as before (a ring loaded by forwarded frames then holds every command)");
+static NP6X_PARAM_RO unsigned int ft_del_inflight = 128;
+np6x_param(ft_del_inflight, uint, 0644);
+np6x_param_desc(ft_del_inflight, "a delete is posted while fewer entries than this are in flight on the host TX ring (as counted by ft_guard_cmds): a mass delete leaves the rest of the ring to the frames (default 128, a quarter of the ring; 0: a quarter of the ring free, as before)");
+static NP6X_PARAM_RO unsigned int ft_del_stop_ms;
+np6x_param(ft_del_stop_ms, uint, 0644);
+np6x_param_desc(ft_del_stop_ms, "a deleted flow whose delete is not taken by the NP this long (ms) after the delete (still to post, or posted and still in the host TX ring, or posted again after its entry answered) has the engine flushed: every entry dropped at once by register, the live flows inserted again at their next offer, the dead ones freed without their deletes; no flush when no command was taken since the last one (counted stop_idle); never while IPsec sessions are in the engine (counted stop_ips) (default 0: never, such a delete only counted (late) and logged past 3000 ms)");
 
 /*
  * (and (3)), each writable in every build, default =:
@@ -1129,7 +1258,17 @@ MODULE_PARM_DESC(rxq_size, "entries of each host receive queue: 256, 512 or 1024
  */
 static bool rx_credits;
 module_param(rx_credits, bool, 0444);
-MODULE_PARM_DESC(rx_credits, "1 = at probe, the credit thresholds of the host queues on the internal link (xg_waitl, xg_waith) set to the values of the stock driver, read before and back (default N: not written, as before; read at probe)");
+MODULE_PARM_DESC(rx_credits, "1 = at probe, the credit thresholds of the host queues on the internal link (xg_waitl, xg_waith) set to the values of the stock driver, read before and back (default N: not written, as before, but on a board that needs them, the 100F; read at probe)");
+
+/*
+ * hrx_thr: threshold of each host receive queue of the egress switch,
+ * the same value in the four fields of osw hrx_thr0/hrx_thr1, applied at
+ * probe only (fnp6x_hrx_thr_setup). 0xf, the reset value: nothing
+ * written after a reset. Outside 0x1..0x3f: refused, 0xf taken.
+ */
+static unsigned int hrx_thr = NP6X_OSW_HRX_THR_RESET;
+module_param(hrx_thr, uint, 0444);
+MODULE_PARM_DESC(hrx_thr, "threshold of each host receive queue of the egress switch, 0x1 to 0x3f, the same in the four fields, applied at probe; a word already holding it is not written; another value refused, 0xf taken (default 0xf: the reset value, nothing written after a reset; read at probe)");
 
 static unsigned int rx_nq = NP6X_RXNQ_BOARD;
 module_param(rx_nq, uint, 0444);
@@ -1145,7 +1284,7 @@ np6x_param_desc(rx_nq_tbl, "rx_nq > 1 and rx_nq_lif: bit 0 trunkcfg[lif + q] = m
 
 static unsigned int rx_nq_init = NP6X_RXNQ_INIT_ALL;
 module_param(rx_nq_init, uint, 0444);
-MODULE_PARM_DESC(rx_nq_init, "q4f, rx_nq > 1 with rx_nq_lif: at probe, without a VS, bit 0 trunkcfg[255] = base 0, num rx_nq (the HIF init form of FortiOS), bit 1 (with bit 0) srctgtact of the port LIFs 64..64+n-1 (n ports of the board) fwd_tgtp 1 -> 0xff (trunk 255), each entry read before, read back, put back at a stop (default 3; 0: trunk 255 at the VS creation only)");
+MODULE_PARM_DESC(rx_nq_init, "q4f, rx_nq > 1 with rx_nq_lif: at probe, without a VS, bit 0 trunkcfg[255] = base 0, num rx_nq (the HIF init form of FortiOS), bit 1 (with bit 0) srctgtact of the port LIFs 64..64+n-1 (n ports of the board) fwd_tgtp 1 -> 0xff (trunk 255), once the port LIF lines of the hwinit file ran (otherwise not read), each entry read before, read back, put back at a stop (default 3; 0: trunk 255 at the VS creation only)");
 
 static int rx_map = NP6X_RX_MAP_BOARD;
 module_param(rx_map, int, 0444);
@@ -1255,7 +1394,7 @@ MODULE_PARM_DESC(combo_wr, "80F wan1/wan2: debugfs combo may write page 18 reg 2
 
 static NP6X_PARAM_RO unsigned int htx_pbamax;
 np6x_param(htx_pbamax, uint, 0444);
-np6x_param_desc(htx_pbamax, "host transmit buffer limit of a lan port, xpx_qctlx 9:0 (1 to 1023; 0 = kept, 0xc as the loader; default 0)");
+np6x_param_desc(htx_pbamax, "host transmit buffer limit, xpx_qctlx 9:0, of each 1G board port at probe and of a lan port at its open (1 to 511; 0 = kept, 0xc as the loader; default 0)");
 
 static NP6X_PARAM_RO bool pq_ext = true;
 np6x_param(pq_ext, bool, 0444);
@@ -1717,6 +1856,14 @@ np6x_param_desc(swdev_ext_max, "notifications (ADD and DEL) per pass of the swde
 static NP6X_PARAM_RO unsigned int swdev_ext_lookup = NP6X_EXT_LOOKUP_HIT;
 np6x_param(swdev_ext_lookup, uint, 0644);
 np6x_param_desc(swdev_ext_lookup, "a candidate of the swdev_ext_ms scan is told only if the lookup (op 0) of the key echoed by op 5 hits (1, default; told entries checked so at each pass, the whole scan only when hw_lrn/hw_age moved or every 16 passes), and gives back the same LIF (2); 0 = op 5 trusted (whole scan at each pass)");
+/*
+ * swdev_ext_trunk: the entries the IVS learned toward the trunk LIF of a
+ * bond slot whose trunk is a member of the VS (lag 3, swdev_lag) told to
+ * the bridge on the bond, as those of a member port on its port; and a flow
+ * entering by that bond keyed as one of a member (pid_in = vsid, untagged form).
+ */
+np6x_tune(swdev_ext_trunk, 1, 1, 1, true,
+	  "1: the swdev_ext_ms scan also tells the bridge the stations the IVS learned toward the trunk LIF of a bond in the VS (ADD_TO_BRIDGE on the bond while it is a port of the bridge of the VS; DEL_TO_BRIDGE when gone, at the leave of the trunk, at a bridge MAC change), so that br_fill_forward_path finds the bond and a routed flow through it reaches the driver; a flow entering by such a bond is keyed as one of a member of the VS (vsid, VID 0; refused in the VLAN form or with ft_swr_vskey N), flows of the bond keyed so dropped when the trunk leaves the VS or changes form; taken at each pass and insert; default 1; 0: neither (entries told before are still withdrawn); writable in every build");
 
 /*
  * swdev_foreign_keep: a bridge holding, beside members of the VS, a port
@@ -1730,6 +1877,18 @@ np6x_param_desc(swdev_ext_lookup, "a candidate of the swdev_ext_ms scan is told 
  */
 #define NP6X_FACE_MAP_BITS	8
 #define NP6X_FACE_MAP_N		(1u << NP6X_FACE_MAP_BITS)
+#define NP6X_FACE_WAYS		4
+
+/*
+ * a set of the face map: up to NP6X_FACE_WAYS source MACs of one hash, each
+ * way ether_addr_to_u64 << 16 | board port index + 1 (0: free), one u64
+ * written whole, so that the lock-free readers never see a key with the
+ * port of another; next: the way the next learn evicts when none is free
+ */
+struct fnp6x_face_set {
+	u64 way[NP6X_FACE_WAYS];
+	u8 next;
+};
 
 /* LIF of a host frame (fnp6x_tx_face): the port LIF unless FORCED or MIRROR */
 enum {
@@ -1783,7 +1942,7 @@ np6x_param(hwinit, uint, 0444);
 np6x_param_desc(hwinit, "at probe, play the sequence file hwinit_file (/lib/firmware) instead of stage D, rx_enable last, lines after it once the ports are up; stage D (tbl_init) when the file is missing or a line fails: 0 off (default), 1 on");
 static NP6X_PARAM_RO char *hwinit_file;
 np6x_param(hwinit_file, charp, 0444);
-np6x_param_desc(hwinit_file, "sequence file of hwinit, under /lib/firmware (default: the board's, np6xlite-hwinit.seq on the 40F, np6xlite-hwinit-80f.seq on the 80F)");
+np6x_param_desc(hwinit_file, "sequence file of hwinit, under /lib/firmware (default: the board's, np6xlite-hwinit.seq on the 40F, np6xlite-hwinit-80f.seq on the 80F, np6xlite-hwinit-100f.seq on the 100F)");
 
 /*
  * (L7):
@@ -1974,6 +2133,8 @@ MODULE_PARM_DESC(sse_msg_dump, "with sse_cmd, first messages from the NP whose f
 #endif
 
 #define NP6X_TXQ_SIZE		512
+#define NP6X_TX_CMD_RESERVE	8	/* host TX entries the frames leave to the engine commands */
+#define NP6X_DEL_LATE_MS	3000	/* ft_del_stop_ms 0: a delete not taken this long is counted (late) and logged */
 #define NP6X_NR_BOARD_PORTS	NP6X_NR_BOARD_PORTS_MAX	/* the most ports of a board (80F: 10) */
 #define NP6X_WAN		0
 
@@ -2079,13 +2240,33 @@ struct fnp6x_swdev_fdb_ev {
 /*
  * An entry added by the user to the bridge (static, local or extern_learn,
  * as notified by SWITCHDEV_FDB_ADD_TO_DEVICE with added_by_user), keyed by
- * MAC and VID whatever its port: the pass of the entries learned by the IVS
- * never tells the bridge over it (its DEL would remove the user entry).
+ * MAC, VID and bridge whatever its port: the pass of the entries learned by
+ * the IVS never tells the bridge over its MAC (its DEL would remove the user
+ * entry).
  */
 #define NP6X_EXT_PIN_MAX	64
 struct fnp6x_ext_pin {
 	u8 mac[ETH_ALEN];	/* never logged */
 	u16 vid;
+	const struct net_device *br;	/* compared only, never dereferenced */
+};
+
+/*
+ * The user entries of a bridge that did not fit in the pins, counted per
+ * bridge: they pin every MAC while their bridge holds a port of the NP
+ * only, so a bridge that loses its last port no longer stops the pass, and
+ * one that gets a port back pins again. A bridge holding no port of the NP
+ * is counted too, its entries added before a port joins. A delete never
+ * lowers a count (it cannot tell a lost entry from one never counted): a
+ * rescan of the bridges sets them again (fnp6x_ext_pin_rescan).
+ * At most NP6X_NR_BOARD_PORTS bridges hold a port of the NP at once: with
+ * no free slot, that of a bridge holding none is taken back for one that
+ * does (its count dropped, ext_lost_drop).
+ */
+#define NP6X_EXT_LOST_BR	(2 * NP6X_NR_BOARD_PORTS)
+struct fnp6x_ext_lost {
+	const struct net_device *br;	/* NULL: free; compared only, never dereferenced */
+	u64 n;
 };
 
 #define NP6X_PHY_PAGE_REG	22	/* Marvell page select */
@@ -2129,6 +2310,20 @@ static const struct fnp6x_board_port fnp6x_ports_80f[] = {
 };
 
 /*
+ * FortiGate 100F: the two ports on MAC ports of the NP, as diagnose npu
+ * np6xlite port-list of FortiOS (dmz MAC port 10, mgmt MAC port 14,
+ * each on a BCM50220 PHY); LIF 0 is dmz (the boot loader's), the LIF of
+ * mgmt its MAC port, as on the 40F and the 80F (LIF 1 is the host queue
+ * LIF, NP6X_LIF_HOST). The 26 other front ports sit behind a switch on
+ * MAC port 18, not described here.
+ */
+static const struct fnp6x_board_port fnp6x_ports_100f[] = {
+	{ "dmz",  10, NP6X_LIF_LOADER, false },
+	{ "mgmt", 14, 14, false },
+	{ "uplink", NP6X_XG_MAC0, NP6X_XG_MAC0, false },	/* xaui_init only */
+};
+
+/*
  * What differs from one board to the other: ports, PHY addresses and
  * MDIO master, the PHY reset sequence (fnp6x_phy_reset), the PCS blocks
  * set up as QSGMII at probe, the SGMII wan of the 40F (its own 88E1510,
@@ -2141,9 +2336,16 @@ struct fnp6x_board {
 	const s8 *phy;			/* MDIO address of the PHY of each port */
 	unsigned int nports;
 	bool wan_sgmii;			/* 40F: wan on its own SGMII PHY (pcs_init, phy_wan_init) */
+	/*
+	 * ports (bit = index) each on an SGMII lane of its own, set up at
+	 * open by fnp6x_sgmii_lane_steps (pcs_init) and left out of the
+	 * QSGMII blocks of the probe (100F: dmz, mgmt)
+	 */
+	u8 sgmii;
 	bool bus_auto;			/* MDIO master of each PHY found by its identifier */
 	const struct fnp6x_led_prof *const *led;	/* LED set-up of each port's PHY, NULL: none */
 	bool reset_80f;			/* PHY reset of the 80F (GPIO 13-15 low bank) */
+	bool reset_100f;		/* PHY reset of the 100F (GPIO 15, 7, 11 low, 25, 24, 14 high) */
 	bool pcs_448;			/* 0x448 <- 0xffffffff after each QSGMII lane (40F, FWF, 80F) */
 	u8 mac_bios;			/* default of mac_bios */
 	u8 combo;			/* ports (bit = index) with an SFP cage on their PHY */
@@ -2163,10 +2365,34 @@ struct fnp6x_board {
 	 */
 	u8 hpe_ring;
 	u8 rx_nq;			/* host receive queues of the board (rx_nq 0) */
+	/*
+	 * MAC port of the link to an external switch (0: none): the XAUI
+	 * registers of that link are read at probe and shown in debugfs
+	 * "xaui", never written by this driver
+	 */
+	u8 sw_mac;
+	/*
+	 * ports (bit = index) on a 10G lane of that link (xaui_init): no PHY,
+	 * left out of the QSGMII blocks, the 10G transmit control at open;
+	 * created only when xaui_init sets them up
+	 */
+	u8 xport;
+	/*
+	 * xaui_init of the board, taken when the parameter is 0: the steps
+	 * that carry the traffic of the switch both ways, the LIF of the
+	 * uplink output to its MAC port (not to the trunk)
+	 */
+	u32 xaui_init;
+	bool rx_credits;		/* rx_credits always on */
 };
 
 static const s8 fnp6x_phy_40f[] = { 0, 7, 6, 5, 4 };
 static const s8 fnp6x_phy_80f[] = { 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+/*
+ * 100F: dmz at address 25, mgmt at 9, both on mmi_0 (identifiers read
+ * after the PHY reset; each address told by the link of its port)
+ */
+static const s8 fnp6x_phy_100f[] = { 25, 9, -1 };
 
 /* LED words of each port's PHY (np6xlite-hw.h): 40F as before, 80F as FortiOS */
 static const struct fnp6x_led_prof *const fnp6x_led_40f[] = {
@@ -2184,6 +2410,11 @@ static const struct fnp6x_dbg_plif fnp6x_plifs_80f[] = {
 	{ 64, 13, "wan1" }, { 65, 12, "wan2" }, { 66, 6, "internal1" }, { 67, 7, "internal2" },
 	{ 68, 8, "internal3" }, { 69, 9, "internal4" }, { 70, 2, "internal5" },
 	{ 71, 3, "internal6" }, { 72, 4, "a" }, { 73, 5, "b" },
+};
+
+/* port LIFs of the 100F: the oids of the stock firmware (deviceinfo nic) */
+static const struct fnp6x_dbg_plif fnp6x_plifs_100f[] = {
+	{ 64, 10, "dmz" }, { 65, 14, "mgmt" }, { 66, NP6X_XG_MAC0, "uplink" },
 };
 
 /* the LIF plan of a board, from its ports alone */
@@ -2218,6 +2449,43 @@ static const struct fnp6x_board fnp6x_board_80f = {
 	FNP6X_BOARD_LIFS(fnp6x_ports_80f),
 	.hpe_ring = NP6X_HPE_RING_80F, .rx_nq = NP6X_RXNQ_80F,
 };
+/*
+ * 100F: one CPU per host queue as on the 80F (eight cores). dmz and mgmt
+ * each on an SGMII lane of its own (PCS 2 and 3, lane 0), set up at open
+ * as the boot loader leaves the mgmt lane; the MAC as the boot loader
+ * leaves mgmt (mac_bios: transmit control bits 13:10 = 6, rx_max_len
+ * 0x07d0003c; its receive control is not 0x3). Both PHYs on mmi_0 (no
+ * lan_bus), plain clause 22 (autonegotiation restarted at open, link read
+ * in BMSR). No LED profile, no pcs_448: not known on this board. The
+ * sequence file is np6xlite-hwinit-100f.seq (stage D when missing or stopped).
+ */
+static const struct fnp6x_board fnp6x_board_100f = {
+	.name = "FortiGate 100F", .ports = fnp6x_ports_100f, .phy = fnp6x_phy_100f,
+	.nports = ARRAY_SIZE(fnp6x_ports_100f), .reset_100f = true,
+	.sgmii = BIT(0) | BIT(1), .mac_bios = NP6X_MAC_BIOS_80F,
+	.hwinit_file = "np6xlite-hwinit-100f.seq", .ddr = &fnp6x_ddr_100f,
+	.plif = fnp6x_plifs_100f, .nplif = ARRAY_SIZE(fnp6x_plifs_100f),
+	/*
+	 * the LIF plan of its ports, its VLAN VS at the array bound: ids of
+	 * the outbound SA after them
+	 */
+	.vs0 = NP6X_PLAN_VS0(ARRAY_SIZE(fnp6x_ports_100f)), .vl_n = NP6X_VL_VS_MAX,
+	.lag_lif0 = NP6X_PLAN_LAG0(ARRAY_SIZE(fnp6x_ports_100f)),
+	.hpe_ring = NP6X_HPE_RING_80F, .rx_nq = NP6X_RXNQ_80F,
+	.sw_mac = 18, .xport = BIT(2),
+	/*
+	 * bits 0-4, 6-14, 16 and 17 of xaui_init: every step of the link set
+	 * up at probe, the uplink LIF out by MAC port 2 (bit 15 clear), the
+	 * 64-bit command store left out (bit 5 clear)
+	 */
+	.xaui_init = 0x37fdf, .rx_credits = true,
+};
+static_assert(ARRAY_SIZE(fnp6x_ports_100f) <= NP6X_NR_BOARD_PORTS);
+static_assert(ARRAY_SIZE(fnp6x_phy_100f) == ARRAY_SIZE(fnp6x_ports_100f));
+static_assert(ARRAY_SIZE(fnp6x_plifs_100f) == ARRAY_SIZE(fnp6x_ports_100f));
+static_assert(NP6X_PLAN_OK(ARRAY_SIZE(fnp6x_ports_100f)) &&
+	      NP6X_PLAN_VL_N(ARRAY_SIZE(fnp6x_ports_100f)) >= NP6X_VL_VS_MAX &&
+	      NP6X_VL_VS_MAX * (ARRAY_SIZE(fnp6x_ports_100f) + 1) <= NP6X_IVS_MB_DEPTH);
 static_assert(ARRAY_SIZE(fnp6x_ports_40f) <= NP6X_NR_BOARD_PORTS);
 static_assert(ARRAY_SIZE(fnp6x_ports_80f) <= NP6X_NR_BOARD_PORTS);
 static_assert(ARRAY_SIZE(fnp6x_phy_40f) == ARRAY_SIZE(fnp6x_ports_40f));
@@ -2510,6 +2778,7 @@ struct fnp6x_port {
 	bool led_set;		/* leds=1: r16/r17 below are the values in force */
 	u16 led_r16, led_r17;	/* last values written (put back at open if lost) */
 	int speed, duplex;	/* link speed (Mbit/s, 0 unknown) and full duplex, at link up */
+	int phy_std;		/* speed from clause 22 registers: 0 not known yet, 1 yes, -1 register 17 */
 	bool swdev_in;		/* member of the swdev VS (swdev=1, joined a bridge) */
 	/*
 	 * offloaded to its bridge (switchdev_bridge_port_offload), asked as
@@ -2533,6 +2802,8 @@ struct fnp6x_port {
 	bool fld_seen;		/* tried once at least (debugfs lag) */
 	u16 fld_saved;		/* r26 read before the first write */
 	int fld_before, fld_after, fld_ret;	/* last try: read, read back (or error), result */
+	struct fnp6x_txp txp;	/* priority meter of the host frames (txd_prio_mbps), under np->tx_lock */
+	struct fnp6x_txp txps;	/* the same, frames of txd_prio_small bytes at most (tx_lock) */
 	/* combo port (80F wan1/wan2) */
 	int combo_id;		/* 0 not read yet, 1 PHY of the 88E1545 family at 6/7, -1 not */
 	bool fiber;		/* carrier taken from the fibre side (combo_fiber) */
@@ -2700,10 +2971,43 @@ struct fnp6x_lf {
 	/*
 	 * flows of the flow table looked at again at a policy event, lf_mode
 	 * or not (fnp6x_xs_ft_work): passes, flows looked at, taken back
-	 * (deleted and torn down), offers refused for an event during them
+	 * (deleted and torn down), offers refused for an event during them;
+	 * the fast pass (xs_ft_work, on its queue: unbound, high priority;
+	 * NULL: the per-CPU queue), then the full walk (xs_full_work, unbound,
+	 * normal priority), ft_lock released in between; time before which
+	 * no fast pass is run inside a full walk (xs_nest_t)
 	 */
-	struct work_struct xs_ft_work;
+	struct work_struct xs_ft_work, xs_full_work;
+	struct workqueue_struct *xs_wq;
+	u64 xs_nest_t;
 	u64 xs_ft_runs, xs_ft_seen, xs_ft_taken, xs_ft_race;
+	/*
+	 * (xs_fast): selectors of the policy events not walked yet (xq_n of
+	 * them, under xq_lock, queued from any context), the copy the worker
+	 * walks (xq_run, worker only); fast passes, the ones run inside a
+	 * full walk, flows they took back, their time (us, last and most);
+	 * events left to the full walk only (not modelled, flush, queue
+	 * full) and new bypass policies (nothing to take back); time of the
+	 * oldest queued event (xq_t, under xq_lock), delay from it to the end
+	 * of the fast pass that took it (lat, waits for ft_lock included,
+	 * last and most), passes cut short by the bound on rounds; events
+	 * whose selector, or its mirror, was queued already (nothing to add:
+	 * one of the three policies of a tunnel, in, out and forward)
+	 */
+	spinlock_t xq_lock;
+	unsigned int xq_n;
+	u64 xq_t;
+	struct fnp6x_xq_sel xq[NP6X_XQ_MAX], xq_run[NP6X_XQ_MAX];
+	u64 xs_fast_runs, xs_fast_nested, xs_fast_taken, xs_fast_full, xs_fast_skip, xs_fast_cut, xs_fast_dup;
+	u32 xs_fast_us, xs_fast_us_max, xs_fast_lat, xs_fast_lat_max;
+	/*
+	 * (xs_fast) deletes of a walk posted at the pace of the NP: time
+	 * spent waiting for it in this run (U64_MAX: given up), waits, runs
+	 * that gave up, deletes left to post at the end of the last run; time
+	 * spent waiting in all (xs_waited)
+	 */
+	u64 xs_wait_ns, xs_waited, xs_del_wait, xs_del_stop;
+	u32 xs_del_left;
 	u64 xs_rinert, xs_rdoubt;	/* policy routing rules inert for a conntrack, or in doubt */
 	/* refusals "drv" by error; passes held back by lf_dead_gate */
 	u64 drv_e[NP6X_LF_E_NR];
@@ -2729,6 +3033,9 @@ enum fnp6x_rxfin_vlan {
 	FNP6X_RXFIN_V_NONE,	/* no tag */
 	FNP6X_RXFIN_V_N
 };
+
+#define NP6X_SPREAD_NCPU	8	/* CPUs of the SoC: counters of rx_dec_spread */
+#define NP6X_PAIR_SLOTS		1024	/* (rx_dec_spread 2) entries of the table of connections, a power of 2 */
 
 struct fnp6x {
 	struct fnp c;		/* npcommon, first member (fnp_port.np == fnp6x_port.np) */
@@ -2759,7 +3066,9 @@ struct fnp6x {
 	unsigned int rx_nq;		/* host receive queues served (rx_nq) */
 	unsigned int mac_bios;		/* mac_bios, board default resolved */
 	unsigned int rx_buf;		/* rx_buf, length of a host receive buffer */
+	gfp_t rx_gfp;			/* zone flags of the receive buffers (rx_low_mem) */
 	bool rxlen_w;			/* rx_max_len open to the jumbo path (fnp6x_rxlen_set only) */
+	bool rx_big;			/* a port MTU above NP6X_MTU_NOJUMBO: rx_buf buffers (rx_buf_mtu) */
 	u32 rxlen_have, rxlen_raised;	/* bit = MAC port, value read / value written not the one read */
 	u32 rxlen_orig[32];		/* rx_max_len read at the first open (jumbo=1) */
 	struct fnp6x_rxq rxq[NP6X_RXNQ_MAX];	/* [1..rx_nq-1]; queue 0 keeps napi and poll_hrt */
@@ -2814,7 +3123,33 @@ struct fnp6x {
 	/* what this load changed, undone by the shutdown hook (quiesce) */
 	bool stage1;		/* host queues reset by this load */
 	bool serdes_by_us;	/* SERDES brought up by fnp6x_serdes_setup */
+	u8 sds_ord;		/* order of its last run (NP6X_SDS_ORD_*) */
+	unsigned int sds_fallbacks;	/* runs ended in the boot loader's order */
 	void __iomem *pma;	/* NP6X_PMA_PHYS, mapped with serdes_full only */
+	/* board with sw_mac: the XAUI words as found at probe (fnp6x_xaui_snap) */
+	u32 xaui_boot[NP6X_XAUI_NR];
+	u32 xaui_sysc_boot;
+	bool xaui_snapped;
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+	/* debugfs xdiag: output of the last command list, dead man of its writes */
+	struct mutex xd_lock;
+	char *xd_out;
+	size_t xd_len;
+	bool xd_armed;
+	unsigned long xd_deadline;
+	unsigned int xd_budget;
+	u32 xd_writes;
+#endif
+	bool xaui_w;			/* the guard of xaui_init, open while it runs */
+	struct fnp6x_xlink xl;		/* bring-up and lock check of the 10G link */
+	bool p2l_w;			/* otrunk_prt2lnk writes: open while xaui_init bit 14 runs */
+	/* the words of fnp6x_xopen_off before (0) and after (1) the open of the 10G port */
+	u32 xopen[2][NP6X_XOPEN_N];
+	u8 xopen_have;			/* bit 0: before, bit 1: after */
+	/* indirect USXGMII operations of xaui_init: done, busy read, still busy, read back off */
+	u16 usx_ops, usx_busy, usx_stuck, usx_rb_bad;
+	/* MAC, trunk and table words of xaui_init bits 6-8, 10-14 and 16: written, read back other than the value */
+	u16 xpx_w, xpx_rb_bad;
 	unsigned int pma_written;	/* PMA writes done (not counting "already") */
 	unsigned int pma_diff;		/* serdes_full=2: PMA words found off the list */
 	bool tce_moved;		/* TCE counter base moved, boot loader's value below */
@@ -3075,6 +3410,8 @@ struct fnp6x {
 	u64 ext_runs, ext_scans, ext_gated, ext_add, ext_del, ext_busy, ext_full, ext_defer;
 	u64 ext_miss, ext_lifdiff, ext_notbr, ext_abort, ext_err, ext_over, ext_nerr;
 	u64 ext_conv;		/* entries learned in software on the member, told (extern_learn) */
+	u64 ext_tr_add, ext_tr_del, ext_tr_ft;	/* swdev_ext_trunk: told on a bond, withdrawn; flows of the bond dropped */
+	bool ext_tr_seen;	/* a flow of a bond keyed as a member of the VS parsed once (never cleared) */
 	int ext_last;		/* first error of the last pass */
 	u64 swdev_brmac;	/* MAC of the bridge of the VS (ether_addr_to_u64), 0 none */
 	/* its former MACs while the VS stays up (fnp6x_ft_smac_old), 0 = empty slot */
@@ -3096,12 +3433,13 @@ struct fnp6x {
 	 * swdev_foreign_keep as taken by the last sync (under rtnl and
 	 * swdev_lock); relay: a port out of the NP is in the bridge of the VS.
 	 * face_map: source MAC of the frames switched by the NP to its board
-	 * port (ether_addr_to_u64 << 16 | index + 1), one u64 per slot, written
-	 * by the receive paths and the swdev_ext_ms pass, read lock-free
+	 * port, NP6X_FACE_WAYS per hash (struct fnp6x_face_set), written by the
+	 * receive paths and the swdev_ext_ms pass, read lock-free; face_evict:
+	 * a MAC put out of its set, full, by another one
 	 */
 	bool swdev_keep, swdev_relay;
-	u64 swdev_face_port, swdev_face_miss;
-	u64 swdev_face_map[NP6X_FACE_MAP_N];
+	u64 swdev_face_port, swdev_face_miss, swdev_face_evict;
+	struct fnp6x_face_set swdev_face_map[NP6X_FACE_MAP_N];
 	u64 swdev_face_untag;	/* frames of the face delivered untagged */
 	/* static FDB entries: [0] = bridge-MAC entry, then bridge fdb add of the members */
 	bool swdev_mgm;		/* guard: IVS mgm keys, dati and command open for our commands only */
@@ -3170,15 +3508,18 @@ struct fnp6x {
 	struct fnp6x_swdev_fdb_ev swdev_q[16];
 	unsigned int swdev_q_n;
 	/*
-	 * user entries of the bridges holding a port of the NP (swdev_q_lock);
-	 * lost: adds that did not fit since the last rescan, never lowered by
-	 * a delete (fnp6x_ext_pin_event); stale: the table may differ from the
-	 * bridges, rebuilt before the next use (fnp6x_ext_pin_rescan); gen:
-	 * bumped by every change, a rescan raced by one is dropped
+	 * user entries of the bridges (swdev_q_lock): pinned, or lost (did not
+	 * fit) per bridge, a lost count never lowered by a delete
+	 * (fnp6x_ext_pin_event); stale: the table may differ from the bridges,
+	 * rebuilt before the next use (fnp6x_ext_pin_rescan); gen: bumped by
+	 * every change, a rescan raced by one is dropped
 	 */
 	struct fnp6x_ext_pin ext_pin[NP6X_EXT_PIN_MAX];
 	unsigned int ext_pin_n;
-	u64 ext_pin_lost;
+	struct fnp6x_ext_lost ext_lost[NP6X_EXT_LOST_BR];
+	u64 ext_lost_drop, ext_lost_purge;	/* counts dropped (no slot); forgotten with their bridge */
+	u64 ext_lost_hc;	/* fnp6x_ext_lost_held while ext_lost_hv (fnp6x_ext_lost_hc) */
+	bool ext_lost_hv;
 	bool ext_pin_stale;
 	unsigned int ext_pin_gen;
 	u64 ext_pin_scans, ext_pin_scan_fail;
@@ -3258,7 +3599,14 @@ struct fnp6x {
 	 */
 	u32 ins_ep, rp_gen, rp_left, rp_pend, rp_wait;
 	struct list_head ft_recent;
-	u64 ft_del_ring;		/* deletes left to the dead list, the ring three quarters full */
+	u64 ft_del_ring;		/* deletes left to the dead list, ft_del_inflight reached */
+	DECLARE_BITMAP(tx_cmd_map, NP6X_TXQ_SIZE);	/* host TX entries holding an engine command: set at the post, cleared at the reclaim (tx_lock) */
+	u32 tx_cmd_seq, tx_cmd_done;	/* engine commands posted, taken back by the reclaim (tx_lock; wrap-safe compares) */
+	unsigned int txp_mbps;		/* txd_prio_mbps of txp_mult (tx_lock) */
+	u32 txp_mult;			/* fnp6x_txp_mult(txp_mbps) (tx_lock) */
+	u64 ft_del_late, ft_del_stop, ft_del_stop_ips, ft_del_stop_err;
+	u64 ft_del_stop_idle, ft_del_stop_free;	/* flushes skipped (no command taken since the last one), dead flows freed by one */
+	u32 ft_stop_done;		/* commands taken back when the last flush began */
 	struct fnp6x_wave wave;		/* inserts and deletes posted, under ft_lock */
 	u32 q_rx_ck;			/* cookie of the last reply to a query received */
 	/* queries held by a wave, passes put off by it; checks given up with their flow; writes held by a query */
@@ -3347,6 +3695,7 @@ struct fnp6x {
 	/* deletes posted and awaiting a miss (del_confirm), their outcomes */
 	unsigned int ft_del_wait_n;
 	u64 ft_del_ok, ft_del_tmo, ft_del_hit, ft_del_repost, ft_del_q, ft_del_noq;
+	u64 ft_del_drain;	/* messages handled by the dead list work before its confirmations */
 	/*
 	 * type-2 messages of a key whose delete awaits its confirmation, then
 	 * its query missed, hit (the message was no proof), or missed with no
@@ -3511,6 +3860,9 @@ struct fnp6x {
 	u64 ips_q_held, ips_q_sent, ips_q_full, ips_q_tmo, ips_q_purge, ips_q_busy;
 	u64 ips_tx_vif;			/* frames sent to LIF 249 (every frame of a flow) */
 	u64 ips_tx_enc;			/* ESP of a software SA passed while out SAs are offloaded */
+	/* ESP in UDP: of a software SA passed, shaped so but not proven (dropped), refused at offload_ok */
+	u64 ips_tx_natt, ips_tx_natt_no, ips_ok_natt;
+	u64 ips_ref_natt;		/* SAs refused: UDP or TCP encapsulation */
 	u64 ips_tx_miss;		/* frames of ipsec_out_miss_test flows sent to LIF 249 */
 	u64 ips_tx_miss_hw;		/* true misses seen by the T sample (srhtot moved, srhhit +0; keyed by the SA) */
 	u64 ips_xlt_set, ips_xlt_back, ips_xlt_err;	/* osw_tun_xlt of outbound SAs (ipsec_out_xlt) */
@@ -3541,6 +3893,21 @@ struct fnp6x {
 	/* the inbound SAs by index, for the secpath of the decrypted frames (RCU readers) */
 	struct xarray ips_ibx;
 	u64 ips_rx_vif, ips_rx_sp, ips_rx_nosa, ips_rx_drop, ips_rx_nogro;
+	/* (rx_dec_spread) hashes moved, by CPU of the poll (each written by its CPU), and none other online */
+	u64 ips_rx_shift[NP6X_SPREAD_NCPU], ips_rx_noalt;
+	/*
+	 * (rx_dec_spread 2) jiffies of a recent decrypted frame: read by each
+	 * clear frame, rewritten by the decrypted frames at most once per half
+	 * of its lifetime; a cache line of its own (pair_tab is aligned too)
+	 */
+	unsigned long pair_dec_seen ____cacheline_aligned_in_smp;
+	/*
+	 * (rx_dec_spread 2) by connection, the CPU that polled its last clear
+	 * frame (written by that CPU in NAPI, read in NAPI by the CPU of its
+	 * decrypted frames), and the CPU RPS last got for a decrypted frame of it
+	 */
+	u64 pair_tab[NP6X_PAIR_SLOTS] ____cacheline_aligned_in_smp;
+	u8 pair_dcpu[NP6X_PAIR_SLOTS];
 	u64 ips_rx_act[4];	/* ipsec-vif frames by action of write-back word 0 (bits 9:8) */
 	u32 ips_rx_w0;		/* write-back word 0 of the last one */
 	u8 ips_rx_last[NP6X_HTAG_LEN];	/* host tag of the last frame of the vif */
@@ -3555,6 +3922,14 @@ struct fnp6x {
 	u64 ips_lft_runs, ips_lft_rd, ips_lft_early;
 	/* SAs refused for a replay state, entries kept for a session left in the engine */
 	u64 ips_ref_replay, ips_keep;
+	/* hrx_thr at probe: the writes armed, hrx_thr0 and hrx_thr1 read before */
+	bool hrxt_w;
+	u32 hrxt_before[2];
+	/* pdq_host_th, pdq_fwd_th at probe: the offset armed (0: none), the word armed, the word found there */
+	u32 egq_w, egq_want, egq_back;
+	/* que_ctrl of each board port at probe, before and after; state of the write */
+	u32 egq_before[NP6X_NR_BOARD_PORTS], egq_after[NP6X_NR_BOARD_PORTS];
+	u8 egq_st[NP6X_NR_BOARD_PORTS];
 };
 
 static const char fnp6x_gstrings[][ETH_GSTRING_LEN] = {
@@ -3594,8 +3969,12 @@ static bool fnp6x_wr_ok(struct fnp6x *np, u32 off, u32 val)
 	    fnp6x_lagmac_wr_allowed(off, val, np->lagmac_arm, np->lagmac_w, np->lagmac_lif) ||
 	    fnp6x_pcs448_wr_allowed(off, val, np->bd && np->bd->pcs_448,
 				    np->pcs448_w) ||
+	    fnp6x_xaui_wr_allowed(off, val, np->xaui_w ? readl(np->base + off) : 0, np->xaui_w) ||
+	    fnp6x_prt2lnk_wr_allowed(off, val, np->bd && np->bd->sw_mac, np->p2l_w) ||
 	    fnp6x_cfgj_wr_allowed(off, val, np->cfgj_w, cfg_jumbo, np->cfgj_back) ||
 	    fnp6x_xgw_wr_allowed(off, val, np->xgw_w, np->xgw_before[0], np->xgw_before[1]) ||
+	    fnp6x_hrxt_wr_allowed(off, val, np->hrxt_w, np->hrxt_before[0], np->hrxt_before[1]) ||
+	    fnp6x_egq_wr_allowed(off, val, np->egq_w, np->egq_want, np->egq_back) ||
 	    fnp6x_cwi_wr_allowed(off, val, np->cwim_w, np->cwim_want, np->cwim_back) ||
 	    fnp6x_cwie_wr_allowed(off, val, np->cwie_w, np->cwie_want, np->cwie_back) ||
 	    fnp6x_fpa_wr_allowed(off, val, np->fpa_w, np->fpa_boot) ||
@@ -4161,7 +4540,9 @@ static unsigned int fnp6x_qsgmii_blocks(const struct fnp6x *np)
 
 	for (i = 0; i < np->bd->nports; i++)
 		mac[i] = np->bd->ports[i].mac_port;
-	return fnp6x_qsgmii_blocks_of(np->l, mac, np->bd->nports, np->ports_mask,
+	/* a port on an SGMII lane of its own is set up at open, not here */
+	return fnp6x_qsgmii_blocks_of(np->l, mac, np->bd->nports,
+				      np->ports_mask & ~(unsigned int)(np->bd->sgmii | np->bd->xport),
 				      np->bd->wan_sgmii);
 }
 
@@ -4584,6 +4965,12 @@ static void fnp6x_pma_check(struct fnp6x *np)
 	}
 }
 
+/* order of the SERDES bring-up of this board (NP6X_SDS_ORD_*) */
+static unsigned int fnp6x_sds_order(struct fnp6x *np)
+{
+	return np->bd && np->bd->sw_mac ? NP6X_SDS_ORD_CLK : 0;
+}
+
 /*
  * SERDES bring-up: the sequence the boot loader itself runs for its TFTP
  * network (PMA power-up, then the lane
@@ -4595,44 +4982,62 @@ static void fnp6x_pma_check(struct fnp6x *np)
  * whole sequence: the PMA first (fnp6x_pma_setup, boot loader order), the
  * wait on pwr_sts of lane 0 after pwr_ctrl (four times, as the boot
  * loader), and rstln0..3 (the wan is on lane 2); serdes_full=2 the same
- * with the PMA only read (fnp6x_pma_check). Every write is verified
- * and the sequence stops at the first mismatch or wait that times out
- * Returns 0 up, -EIO otherwise.
+ * with the PMA only read (fnp6x_pma_check). <ord> (NP6X_SDS_ORD_*):
+ * when not 0, the common block is torn down first. <cycle>: on a board
+ * with sw_mac, each wait bounded to NP6X_SDS_WAIT_US. Every write is
+ * verified and the sequence stops at the first mismatch (-EIO) or wait
+ * that times out (-ETIMEDOUT). Returns 0 up.
  */
-static int fnp6x_serdes_setup(struct fnp6x *np)
+static int fnp6x_serdes_seq(struct fnp6x *np, unsigned int ord, bool cycle)
 {
 	const struct fnp6x_layout *l = np->l;
 	u32 cmn = l->serdes0 + NP6X_SDS_CMN_CTRL, sts = l->serdes0 + NP6X_SDS_CMN_STS;
 	u32 clk = l->serdes0 + NP6X_SDS_CLK_EN, rst = l->serdes_top + NP6X_SDS_RSTLN, v;
 	unsigned int ln, sf = fnp6x_serdes_full_stages(serdes_full);
+	bool sw = cycle && np->bd && np->bd->sw_mac;
+	u32 cmn_us = sw ? NP6X_SDS_WAIT_US : 10000000, pwr_us = sw ? NP6X_SDS_WAIT_US : 3000000;
+	char o[16] = "";
 	int ret;
 
-	dev_info(np->dev, "SERDES init (%s): cmn_ctrl %#x sts %#x clk_en %#x pwr_sts %#x rstln %#x %#x %#x %#x\n",
-		 serdes_full == 2 ? "full, PMA kept" : serdes_full ? "full" : "short",
-		 fnp6x_rd(np, cmn), fnp6x_rd(np, sts),
-		 fnp6x_rd(np, clk), fnp6x_rd(np, l->serdes0 + NP6X_SDS_PWR_STS),
-		 fnp6x_rd(np, rst), fnp6x_rd(np, rst + 8), fnp6x_rd(np, rst + 16),
-		 fnp6x_rd(np, rst + 24));
+	if (ord)
+		snprintf(o, sizeof(o), ", order %#x", ord);
+	np->sds_ord = ord;
+	dev_info(np->dev, "SERDES init (%s%s): cmn_ctrl %#x sts %#x clk_en %#x pwr_sts %#x rstln %#x %#x %#x %#x\n",
+		 serdes_full == 2 ? "full, PMA kept" : serdes_full ? "full" : "short", o,
+		 fnp6x_rd(np, cmn), fnp6x_rd(np, sts), fnp6x_rd(np, clk),
+		 fnp6x_rd(np, l->serdes0 + NP6X_SDS_PWR_STS), fnp6x_rd(np, rst),
+		 fnp6x_rd(np, rst + 8), fnp6x_rd(np, rst + 16), fnp6x_rd(np, rst + 24));
 	np->serdes_by_us = true;	/* even a partial bring-up is torn down at shutdown */
 	if ((sf & NP6X_SF_PMA_WRITE) && fnp6x_pma_setup(np))
 		return -EIO;
 	if (sf & NP6X_SF_PMA_READ)
 		fnp6x_pma_check(np);
+	/* clocks off, then cmn_ctrl bit 1, then bit 0 (no write when already so) */
+	if (ord && (fnp6x_wr_chk(np, "SERDES clk_en", clk, NP6X_SDS_CLK_OFF, 0xffff, true, true) ||
+		    fnp6x_wr_chk(np, "SERDES cmn_ctrl", cmn, fnp6x_rd(np, cmn) & ~2u, ~0u,
+				 true, true) ||
+		    fnp6x_wr_chk(np, "SERDES cmn_ctrl", cmn,
+				 fnp6x_sds_cmn_off(fnp6x_rd(np, cmn)), ~0u, true, true)))
+		return -EIO;
 	/* each step verified, stop at the first mismatch; level registers: no write when already set */
 	if (fnp6x_wr_chk(np, "SERDES cmn_ctrl", cmn, 0, ~0u, true, true) ||
 	    fnp6x_wr_chk(np, "SERDES cmn_ctrl", cmn, 1, ~0u, true, true))
 		return -EIO;
-	ret = readl_poll_timeout(np->base + sts, v, v & BIT(0), 1000, 10000000);
+	ret = readl_poll_timeout(np->base + sts, v, v & BIT(0), 1000, cmn_us);
 	if (ret) {
 		dev_warn(np->dev, "SERDES: cmn_sts bit 0 not set (%#x)\n", v);
-		return -EIO;
+		return -ETIMEDOUT;
 	}
+	/* CLK: the clocks open before the common block leaves its reset */
+	if ((ord & NP6X_SDS_ORD_CLK) &&
+	    fnp6x_wr_chk(np, "SERDES clk_en", clk, 0xffff, 0xffff, true, true))
+		return -EIO;
 	if (fnp6x_wr_chk(np, "SERDES cmn_ctrl", cmn, 3, ~0u, true, true))
 		return -EIO;
-	ret = readl_poll_timeout(np->base + sts, v, v & BIT(1), 1000, 10000000);
+	ret = readl_poll_timeout(np->base + sts, v, v & BIT(1), 1000, cmn_us);
 	if (ret) {
 		dev_warn(np->dev, "SERDES: cmn_sts bit 1 not set (%#x)\n", v);
-		return -EIO;
+		return -ETIMEDOUT;
 	}
 	for (ln = 0; ln < 4; ln++)
 		if (fnp6x_wr_chk(np, "SERDES pwr_ctrl",
@@ -4642,22 +5047,61 @@ static int fnp6x_serdes_setup(struct fnp6x *np)
 	/* as the boot loader: pwr_sts of lane 0 bit 0, polled four times, 3 s each */
 	for (ln = 0; (sf & NP6X_SF_PWR_WAIT) && ln < 4; ln++) {
 		ret = readl_poll_timeout(np->base + l->serdes0 + NP6X_SDS_PWR_STS, v, v & BIT(0),
-					 1000, 3000000);
+					 1000, pwr_us);
 		if (ret) {
 			dev_warn(np->dev, "SERDES: pwr_sts bit 0 not set (%#x)\n", v);
-			return -EIO;
+			return -ETIMEDOUT;
 		}
 	}
-	if (fnp6x_wr_chk(np, "SERDES clk_en", clk, 0xffff, 0xffff, true, true) ||
+	if ((!(ord & NP6X_SDS_ORD_CLK) &&
+	     fnp6x_wr_chk(np, "SERDES clk_en", clk, 0xffff, 0xffff, true, true)) ||
 	    fnp6x_wr_chk(np, "SERDES rstln", rst, NP6X_SDS_RSTLN_ON, ~0u, true, true))
 		return -EIO;
 	for (ln = 1; (sf & NP6X_SF_RSTLN) && ln < 4; ln++)
 		if (fnp6x_wr_chk(np, "SERDES rstln", rst + 8 * ln, NP6X_SDS_RSTLN_ON, ~0u, true, true))
 			return -EIO;
-	dev_info(np->dev, "SERDES up: cmn_ctrl %#x sts %#x pwr_sts %#x%s\n",
+	dev_info(np->dev, "SERDES up: cmn_ctrl %#x sts %#x pwr_sts %#x%s%s\n",
 		 fnp6x_rd(np, cmn), fnp6x_rd(np, sts), fnp6x_rd(np, l->serdes0 + NP6X_SDS_PWR_STS),
-		 serdes_full == 2 ? " (full sequence, PMA kept)" : serdes_full ? " (full sequence)" : "");
+		 serdes_full == 2 ? " (full sequence, PMA kept)" :
+		 serdes_full ? " (full sequence)" : "", o);
 	return 0;
+}
+
+/*
+ * SERDES bring-up of the probe and of a SERDES cycle, in the order of the
+ * board (fnp6x_sds_order). A wait out of time in that order (the common
+ * block and every lane, those of the 1G ports too, may be left down) is
+ * followed by one run in the boot loader's order from the common block
+ * torn down again, with an error line. A write refused or read back other
+ * than its value stops at once (hw_fault). <cycle>: called by a SERDES
+ * cycle (rtnl held). Returns 0 up, -EIO otherwise.
+ */
+static int fnp6x_serdes_setup(struct fnp6x *np, bool cycle)
+{
+	const struct fnp6x_layout *l = np->l;
+	u32 cmn = l->serdes0 + NP6X_SDS_CMN_CTRL, clk = l->serdes0 + NP6X_SDS_CLK_EN;
+	unsigned int ord = fnp6x_sds_order(np);
+	int ret;
+
+	ret = fnp6x_serdes_seq(np, ord, cycle);
+	if (ret == -ETIMEDOUT && ord && !np->hw_fault) {
+		np->sds_fallbacks++;
+		dev_err(np->dev, "SERDES: bring-up in order %#x stopped by a wait out of time, once more in the boot loader's order (fallback %u)\n",
+			ord, np->sds_fallbacks);
+		ret = fnp6x_wr_chk(np, "SERDES clk_en (fallback)", clk, NP6X_SDS_CLK_OFF, 0xffff,
+				   true, true);
+		if (!ret)
+			ret = fnp6x_wr_chk(np, "SERDES cmn_ctrl (fallback)", cmn,
+					   fnp6x_rd(np, cmn) & ~2u, ~0u, true, true);
+		if (!ret)
+			ret = fnp6x_wr_chk(np, "SERDES cmn_ctrl (fallback)", cmn,
+					   fnp6x_sds_cmn_off(fnp6x_rd(np, cmn)), ~0u, true, true);
+		if (!ret)
+			ret = fnp6x_serdes_seq(np, 0, cycle);
+		if (ret)
+			dev_err(np->dev, "SERDES: fallback stopped (%d), state unknown\n", ret);
+	}
+	return ret ? -EIO : 0;
 }
 
 /*
@@ -4800,12 +5244,168 @@ static int fnp6x_phy_reset_80f(struct fnp6x *np)
 	return ret;
 }
 
+/* -------------------------------------------- SGMII side of dmz and mgmt */
+
+/*
+ * The PHY of a port on an SGMII lane of its own (100F dmz and mgmt, a
+ * Broadcom PHY in SGMII to copper mode) has a second set of registers
+ * 0-15, the SGMII side, the one that faces the PCS lane. Bit 0 of its
+ * extended register 0x021 (BCM54XX_SHD_MODE_1000BX, reached through
+ * MII_BCM54XX_RDB_ADDR and MII_BCM54XX_RDB_DATA) selects which side
+ * registers 0-15 address: 0 the copper side, the one every other access of
+ * this driver expects, 1 the SGMII side.
+ *
+ * With the BMCR of the SGMII side powered down (BMCR_PDOWN), the copper
+ * link comes up but no frame crosses the lane; neither the BMCR write at
+ * open (copper side) nor a reset of the PCS lane brings the port back.
+ * Clearing BMCR_PDOWN on the SGMII side does, within seconds. So, at
+ * each open, that BMCR is read and, only when it is powered down,
+ * BMCR_PDOWN is cleared (sgmii_pdown_fix) and read back, with one line
+ * that gives the value found. A PHY found healthy gets no write but the
+ * side selection. The copper side is selected again before the MDIO lock
+ * is released, on every path that wrote the selection.
+ */
+#define NP6X_SG_MODE		0x021	/* extended register, bit 0: side selection */
+
+static bool sgmii_pdown_fix = true;
+module_param(sgmii_pdown_fix, bool, 0644);
+MODULE_PARM_DESC(sgmii_pdown_fix, "100F dmz, mgmt: at each open, power the SGMII side of their PHY up when it is found powered down, logged; N = logged only (default Y)");
+
+/* extended register <a> of the PHY of <p>: read, np->mdio_lock held */
+static int __fnp6x_sg_rdb_rd(struct fnp6x *np, struct fnp6x_port *p, u16 a)
+{
+	int ret = __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_WRITE, p->phy,
+				  MII_BCM54XX_RDB_ADDR, a);
+
+	return ret < 0 ? ret : __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_READ, p->phy,
+					       MII_BCM54XX_RDB_DATA, 0);
+}
+
+/*
+ * Side selection <- <mode>, read back, np->mdio_lock held: the value read
+ * back, -EIO when its bit 0 is not the one written, or the MDIO error.
+ */
+static int __fnp6x_sg_side(struct fnp6x *np, struct fnp6x_port *p, u16 mode)
+{
+	int ret = __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_WRITE, p->phy,
+				  MII_BCM54XX_RDB_ADDR, NP6X_SG_MODE);
+
+	if (!ret)
+		ret = __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_WRITE, p->phy,
+				      MII_BCM54XX_RDB_DATA, mode);
+	if (!ret)
+		ret = __fnp6x_sg_rdb_rd(np, p, NP6X_SG_MODE);
+	if (ret >= 0 && ((ret ^ mode) & BCM54XX_SHD_MODE_1000BX))
+		ret = -EIO;
+	return ret;
+}
+
+/* at open, a port on an SGMII lane of its own: see above */
+static void fnp6x_sg_check(struct fnp6x *np, struct fnp6x_port *p)
+{
+	bool fix = READ_ONCE(sgmii_pdown_fix);
+	int id1, id2, mode, sel, bmcr, wr = 0, rb = 0, back;
+	unsigned long flags;
+
+	if (p->phy < 0 || p->phy_dead || !(np->bd->sgmii & BIT(p->idx)))
+		return;
+	/* the extended register window is the one of a Broadcom PHY */
+	id1 = fnp6x_mdio_read(np, p->bus, p->mdc_pin, p->phy, MII_PHYSID1);
+	id2 = fnp6x_mdio_read(np, p->bus, p->mdc_pin, p->phy, MII_PHYSID2);
+	if (id1 < 0 || id2 < 0 ||
+	    (((u32)(id1 & 0xffff) << 16 | (id2 & 0xffff)) & PHY_BCM_OUI_MASK) != PHY_BCM_OUI_4) {
+		netdev_warn(p->ndev, "PHY %d: identifier %04x %04x, SGMII side not checked\n", p->phy,
+			    id1 & 0xffff, id2 & 0xffff);
+		return;
+	}
+	spin_lock_irqsave(&np->mdio_lock, flags);
+	mode = __fnp6x_sg_rdb_rd(np, p, NP6X_SG_MODE);
+	if (mode < 0) {
+		spin_unlock_irqrestore(&np->mdio_lock, flags);
+		netdev_warn(p->ndev, "PHY %d: side selection unreadable (%d), SGMII side not checked\n",
+			    p->phy, mode);
+		return;
+	}
+	sel = __fnp6x_sg_side(np, p, (mode | BCM54XX_SHD_MODE_1000BX) & 0xffff);
+	bmcr = sel < 0 ? sel :
+	       __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_READ, p->phy, MII_BMCR, 0);
+	if (bmcr >= 0 && (bmcr & BMCR_PDOWN) && fix) {
+		/* the self-clearing bits are not written back */
+		wr = __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_WRITE, p->phy, MII_BMCR,
+				     bmcr & ~(BMCR_PDOWN | BMCR_RESET | BMCR_ANRESTART) & 0xffff);
+		rb = wr < 0 ? wr :
+		     __fnp6x_mdio_op(np, p->bus, p->mdc_pin, NP6X_MDIO_OP_READ, p->phy, MII_BMCR, 0);
+	}
+	/* the copper side again, whatever happened above */
+	back = __fnp6x_sg_side(np, p, mode & ~BCM54XX_SHD_MODE_1000BX & 0xffff);
+	spin_unlock_irqrestore(&np->mdio_lock, flags);
+
+	if (back < 0)
+		netdev_err(p->ndev, "PHY %d: copper side not selected again (%d), mode %04x\n",
+			   p->phy, back, mode & 0xffff);
+	if (bmcr < 0)
+		netdev_warn(p->ndev, "PHY %d: SGMII side BMCR unreadable (%d)\n", p->phy, bmcr);
+	else if (!(bmcr & BMCR_PDOWN))
+		return;
+	else if (!fix)
+		netdev_warn(p->ndev, "PHY %d: SGMII side powered down (BMCR %04x), left so (sgmii_pdown_fix=N)\n",
+			    p->phy, bmcr & 0xffff);
+	else if (rb < 0 || (rb & BMCR_PDOWN))
+		netdev_err(p->ndev, "PHY %d: SGMII side powered down (BMCR %04x), not powered up (%d, read back %04x)\n",
+			   p->phy, bmcr & 0xffff, rb < 0 ? rb : -EIO, rb < 0 ? 0 : rb & 0xffff);
+	else
+		netdev_info(p->ndev, "PHY %d: SGMII side powered down (BMCR %04x), powered up (read back %04x)\n",
+			    p->phy, bmcr & 0xffff, rb & 0xffff);
+}
+
+/* ------------------------------------------------------ end SGMII side */
+
+/*
+ * PHY reset of the 100F in the order of the stock board set-up
+ * (NP6X_100F_*): each of lines 15, 7 and 11 of the low bank pulsed in turn
+ * (dir out, low, high), then lines 25, 24 and 14 of the high bank dir out
+ * and high. The stock delays are not known: the pulse of the 40F (100 ms
+ * low, 40 ms after) is used, longer than any PHY reset needs. Each GPIO
+ * write verified (fnp6x_gpio_chk); no pin mux, no system controller
+ * write. Nothing is put back at shutdown (the boot loader resets them).
+ */
+static int fnp6x_phy_reset_100f(struct fnp6x *np)
+{
+	const struct fnp6x_layout *l = np->l;
+	static const u8 lo[] = { 15, 7, 11 }, hi[] = { 25, 24, 14 };
+	unsigned int i;
+	int ret = 0;
+
+	dev_info(np->dev, "PHY reset (100F): low in %#x out %#x dir %#x, high in %#x out %#x dir %#x\n",
+		 fnp6x_rd(np, l->gpio_lo + NP6X_GPIO_IN), fnp6x_rd(np, l->gpio_lo + NP6X_GPIO_OUT_SET),
+		 fnp6x_rd(np, l->gpio_lo + NP6X_GPIO_DIR_SET), fnp6x_rd(np, l->gpio_hi + NP6X_GPIO_IN),
+		 fnp6x_rd(np, l->gpio_hi + NP6X_GPIO_OUT_SET), fnp6x_rd(np, l->gpio_hi + NP6X_GPIO_DIR_SET));
+	for (i = 0; !ret && i < ARRAY_SIZE(lo); i++)
+		ret = fnp6x_gpio_pulse(np, l->gpio_lo, lo[i], NP6X_GPIO_OK_100F);
+	np->gpio_ok = NP6X_GPIO_OK_100F;
+	for (i = 0; !ret && i < ARRAY_SIZE(hi); i++) {
+		ret = fnp6x_gpio_chk(np, "dir out", l->gpio_hi, hi[i], NP6X_GPIO_DIR_SET);
+		if (!ret)
+			ret = fnp6x_gpio_chk(np, "out 1", l->gpio_hi, hi[i], NP6X_GPIO_OUT_SET);
+	}
+	np->gpio_ok = 0;
+	if (!ret)
+		dev_info(np->dev, "PHY reset (100F) done: low out %#x dir %#x, high out %#x dir %#x\n",
+			 fnp6x_rd(np, l->gpio_lo + NP6X_GPIO_OUT_SET),
+			 fnp6x_rd(np, l->gpio_lo + NP6X_GPIO_DIR_SET),
+			 fnp6x_rd(np, l->gpio_hi + NP6X_GPIO_OUT_SET),
+			 fnp6x_rd(np, l->gpio_hi + NP6X_GPIO_DIR_SET));
+	return ret;
+}
+
 static int fnp6x_phy_reset(struct fnp6x *np)
 {
 	const struct fnp6x_layout *l = np->l;
 	unsigned int v;
 	int ret;
 
+	if (np->bd->reset_100f)
+		return fnp6x_phy_reset_100f(np);
 	if (np->bd->reset_80f)
 		return fnp6x_phy_reset_80f(np);
 	v = fnp6x_board_variant(fnp6x_rd(np, l->gpio_hi + NP6X_GPIO_IN));
@@ -5060,6 +5660,29 @@ static void fnp6x_pcs_setup(struct fnp6x *np, unsigned int port)
 }
 
 /*
+ * SGMII lane of a port of its own (np->bd->sgmii), at each open: the
+ * registers before, the steps of fnp6x_sgmii_lane_steps verified one by one
+ * (a mismatch stops with np->hw_fault), the lane status after.
+ */
+static int fnp6x_sgmii_setup(struct fnp6x *np, unsigned int port)
+{
+	unsigned int blk, lane, i;
+	int v[ARRAY_SIZE(fnp6x_pcs_dump_regs)];
+
+	if (fnp6x_pcs_of_port(np->l, port, &blk, &lane))
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(fnp6x_pcs_dump_regs); i++)
+		v[i] = fnp6x_pcs_access(np, blk, lane, fnp6x_pcs_dump_regs[i], false, 0);
+	dev_info(np->dev,
+		 "SGMII MAC %u (PCS %u lane %u) before: regs 0-5 %#x %#x %#x %#x %#x %#x, 0x12-0x14 %#x %#x %#x\n",
+		 port, blk, lane, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+	for (i = 0; i < ARRAY_SIZE(fnp6x_sgmii_lane_steps); i++)
+		if (fnp6x_pcs_wr_chk(np, blk, lane, &fnp6x_sgmii_lane_steps[i]))
+			return -EIO;
+	return 0;
+}
+
+/*
  * enable bits and port tag of the MAC of a port (rx_max_len kept as the
  * BIOS set it), verified writes compared on the fields set (status bits of
  * the receive control left out, and written 0: fnp6x_mac_rx_ctrl)
@@ -5079,24 +5702,36 @@ static int fnp6x_mac_setup(struct fnp6x *np, unsigned int port)
 
 static int fnp6x_mac_setup_locked(struct fnp6x *np, unsigned int port, u32 b)
 {
+	/* a 10G port with xaui_init bit 17: the receive control alone */
+	unsigned int w = fnp6x_open_words(np->bd->sw_mac, xaui_init, port);
 	u32 rx, tx, tag;
 
 	rx = fnp6x_mac_bios_rx(fnp6x_mac_rx_ctrl(fnp6x_rd(np, b + NP6X_MAC_RX_CTRL), port),
 			       np->mac_bios);
 	tx = fnp6x_mac_bios_tx(fnp6x_mac_tx_ctrl(fnp6x_rd(np, b + NP6X_MAC_TX_CTRL)),
 			       np->mac_bios);
+	/* a port of the 10G link (xaui_init): its 10G value, transmit enabled */
+	if (np->bd->sw_mac && (xaui_init & NP6X_XAUI_INIT_MAC) && fnp6x_xg_mac(port))
+		tx = NP6X_MAC_TX_XG | NP6X_MAC_TX_CTRL_EN;
 	tag = fnp6x_rx_tag_pba(fnp6x_rx_tag(fnp6x_rd(np, b + NP6X_MAC_RX_TAG), port),
 			       tx_pbamax, rx_pbamax);
 	np->mac_on |= BIT(port);	/* even a partial set-up is turned off at shutdown */
-	if (fnp6x_wr_chk(np, "MAC rx_ctrl", b + NP6X_MAC_RX_CTRL, rx,
-			 NP6X_MAC_RX_CTRL_GIGA | NP6X_MAC_RX_CTRL_EN, true, true) ||
-	    fnp6x_wr_chk(np, "MAC tx_ctrl", b + NP6X_MAC_TX_CTRL, tx, NP6X_MAC_TX_CFG, true, true) ||
-	    fnp6x_wr_chk(np, "MAC rx_tag", b + NP6X_MAC_RX_TAG, tag,
-			 fnp6x_rx_tag_mask(tx_pbamax, rx_pbamax), true, true) ||
-	    ((np->mac_bios & NP6X_MAC_BIOS_RXLEN) &&
+	if (((w & NP6X_OPEN_RX) &&
+	     fnp6x_wr_chk(np, "MAC rx_ctrl", b + NP6X_MAC_RX_CTRL, rx,
+			  NP6X_MAC_RX_CTRL_GIGA | NP6X_MAC_RX_CTRL_EN, true, true)) ||
+	    ((w & NP6X_OPEN_TX) &&
+	     fnp6x_wr_chk(np, "MAC tx_ctrl", b + NP6X_MAC_TX_CTRL, tx, NP6X_MAC_TX_CFG, true, true)) ||
+	    ((w & NP6X_OPEN_TAG) &&
+	     fnp6x_wr_chk(np, "MAC rx_tag", b + NP6X_MAC_RX_TAG, tag,
+			  fnp6x_rx_tag_mask(tx_pbamax, rx_pbamax), true, true)) ||
+	    ((w & NP6X_OPEN_RXLEN) && (np->mac_bios & NP6X_MAC_BIOS_RXLEN) &&
 	     fnp6x_wr_chk(np, "MAC rx_max_len", b + NP6X_MAC_RX_MAX_LEN,
 			  NP6X_MAC_RX_MAX_LEN_BIOS, ~0u, true, true)))
 		return -EIO;
+	if (w != NP6X_OPEN_ALL)
+		dev_info(np->dev, "MAC %u open: receive control only (transmit control %#x, rx_tag %#x, rx_max_len %#x kept)\n",
+			 port, fnp6x_rd(np, b + NP6X_MAC_TX_CTRL), fnp6x_rd(np, b + NP6X_MAC_RX_TAG),
+			 fnp6x_rd(np, b + NP6X_MAC_RX_MAX_LEN));
 	return 0;
 }
 
@@ -5196,7 +5831,7 @@ static void fnp6x_tx_path(struct fnp6x *np, struct fnp6x_port *p)
 		u32 q = fnp6x_rd(np, b + NP6X_PQ_QCTLX);
 
 		if (qctlx)
-			q = fnp6x_xpx_qctlx(q);
+			q = fnp6x_xpx_qctlx(q, READ_ONCE(qx_limit_lan));
 		fnp6x_wr_chk(np, "xpx_qctlx", b + NP6X_PQ_QCTLX,
 			     fnp6x_xpx_qctlx_pba(q, htx_pbamax), ~0u, true, true);
 	}
@@ -5211,10 +5846,12 @@ static void fnp6x_tx_path(struct fnp6x *np, struct fnp6x_port *p)
 static void fnp6x_lif_tables(struct fnp6x *np, struct fnp6x_port *p)
 {
 	u32 d[4] = { }, loader_w1;
-	unsigned int port = p->link - 1;
+	unsigned int port = p->link - 1, out;
 
 	if (p->lif == NP6X_LIF_LOADER || p->lif == NP6X_LIF_HOST || p->lif >= NP6X_MAX_LIF)
 		return;
+	/* output port of the LIF: its MAC port, or the trunk of the 10G link (xaui_init bit 15) */
+	out = fnp6x_lif_out_port(np->bd->sw_mac, xaui_init, !!(np->bd->xport & BIT(p->idx)), port);
 	if (fnp6x_tbl_op(np, np->l->tbl_lif_cfg, NP6X_LIF_LOADER, d, false)) {
 		netdev_warn(p->ndev, "LIF 0 config unreadable, LIF %u left alone\n", p->lif);
 		return;
@@ -5227,7 +5864,7 @@ static void fnp6x_lif_tables(struct fnp6x *np, struct fnp6x_port *p)
 	}
 	memset(d, 0, sizeof(d));
 	fnp6x_tbl_write(np, "egr_tag", np->l->tbl_egr_tag, p->lif, d);
-	d[1] = fnp6x_lif_cfg_w1(loader_w1, port);
+	d[1] = fnp6x_lif_cfg_w1(loader_w1, out);
 	fnp6x_tbl_write(np, "lif_cfg", np->l->tbl_lif_cfg, p->lif, d);
 	d[0] = p->lif & GENMASK(9, 0);
 	d[1] = 0;
@@ -5237,6 +5874,9 @@ static void fnp6x_lif_tables(struct fnp6x *np, struct fnp6x_port *p)
 	d[1] = lif_act_stock ? NP6X_ACT_STOCK_W1 : NP6X_ACT_HOST_W1;
 	d[2] = d[3] = 0;
 	fnp6x_tbl_write(np, "port_action", np->l->tbl_port_action, p->lif, d);
+	if (out != port)
+		netdev_info(p->ndev, "LIF %u output to port %u (trunk of MAC port %u), word 1 %#x\n",
+			    p->lif, out, port, fnp6x_lif_cfg_w1(loader_w1, out));
 	netdev_info(p->ndev, "LIF %u tables written (MAC port %u)%s\n", p->lif, port,
 		    lif_act_stock ? ", stock action" : "");
 	fnp6x_tx_path(np, p);
@@ -5507,6 +6147,49 @@ static const struct file_operations fnp6x_wan_mtu6_fops = {
 };
 
 /*
+ * hrx_thr at probe, in fnp6x_osw_setup: hrx_thr0 then hrx_thr1, each
+ * read; a word other than the one asked is written and read back, and a
+ * word read back different gets the word found before. At the default
+ * (0xf, the reset value) neither word is written after a reset. Logged
+ * (value asked, each word before and after, writes); debugfs rxcred
+ * shows both words.
+ */
+static void fnp6x_hrx_thr_setup(struct fnp6x *np)
+{
+	static const u32 off[2] = { NP6X_OSW_HRX_THR0, NP6X_OSW_HRX_THR1 };
+	u32 want, after[2];
+	unsigned int i, n = 0;
+
+	if (hrx_thr < NP6X_OSW_HRX_THR_MIN || hrx_thr > NP6X_OSW_HRX_THR_MAX) {
+		dev_warn(np->dev, "hrx_thr %#x: %#x to %#x only, %#x taken\n", hrx_thr,
+			 NP6X_OSW_HRX_THR_MIN, NP6X_OSW_HRX_THR_MAX, NP6X_OSW_HRX_THR_RESET);
+		hrx_thr = NP6X_OSW_HRX_THR_RESET;
+	}
+	want = NP6X_OSW_HRX_THR_WORD(hrx_thr);
+	for (i = 0; i < 2; i++)
+		np->hrxt_before[i] = after[i] = fnp6x_rd(np, off[i]);
+	np->hrxt_w = true;
+	for (i = 0; i < 2; i++) {
+		u64 refused = np->wr_refused;
+
+		if (np->hrxt_before[i] == want)
+			continue;
+		n++;
+		fnp6x_wr(np, off[i], want);
+		after[i] = fnp6x_rd(np, off[i]);
+		if (np->wr_refused == refused && after[i] == want)
+			continue;
+		fnp6x_wr(np, off[i], np->hrxt_before[i]);
+		dev_warn(np->dev, "hrx_thr %#x: %#x, wrote %#x, read back %#x: %#x put back, read %#x\n",
+			 off[i], np->hrxt_before[i], want, after[i], np->hrxt_before[i],
+			 fnp6x_rd(np, off[i]));
+	}
+	np->hrxt_w = false;
+	dev_info(np->dev, "hrx_thr %#x: hrx_thr0 %#x -> %#x, hrx_thr1 %#x -> %#x (%u written)\n",
+		 hrx_thr, np->hrxt_before[0], after[0], np->hrxt_before[1], after[1], n);
+}
+
+/*
  * Host path of the egress switch, once the host queues are started: the
  * readings first (debugfs diag shows them too), then with osw_host_init
  * the values of a boot over the network, then the queue enable of host
@@ -5534,6 +6217,7 @@ static int fnp6x_osw_setup(struct fnp6x *np)
 			if (ret)
 				return ret;
 		}
+	fnp6x_hrx_thr_setup(np);
 	return fnp6x_wr_chk(np, "osw qena0", l->osw_qena0, NP6X_OSW_QENA_ALL, ~0u, true, true); /* 16 queues served by the OSW arbiter */
 }
 
@@ -5641,6 +6325,34 @@ static int fnp6x_pdq_setup(struct fnp6x *np, bool after)
 
 /* ------------------------------------------------------------------ rings */
 
+/* length of the next receive buffer (rx_buf_mtu) */
+static inline unsigned int fnp6x_rx_len(const struct fnp6x *np)
+{
+	if (READ_ONCE(rx_buf_mtu) && !READ_ONCE(np->rx_big))
+		return min(np->rx_buf, NP6X_RX_BUF_DEF);
+	return np->rx_buf;
+}
+
+/*
+ * rx_big from the MTU of the ports, <raise> an MTU about to be set (0:
+ * none). Under RTNL. Logged when it changes.
+ */
+static void fnp6x_rx_big_update(struct fnp6x *np, int raise)
+{
+	unsigned int i, mtu = raise > 0 ? raise : 0;
+	bool big;
+
+	for (i = 0; i < NP6X_NR_BOARD_PORTS; i++)
+		if (np->port[i])
+			mtu = max(mtu, READ_ONCE(np->port[i]->ndev->mtu));
+	big = mtu > NP6X_MTU_NOJUMBO;
+	if (big == np->rx_big)
+		return;
+	WRITE_ONCE(np->rx_big, big);
+	dev_info(np->dev, "receive buffers of %u bytes (largest MTU %u, rx_buf_mtu %d)\n",
+		 fnp6x_rx_len(np), mtu, READ_ONCE(rx_buf_mtu));
+}
+
 /* receive entry i: write-back cleared, descriptor (2 words) for the buffer at dma */
 static inline void fnp6x_rxd_fill(struct fnp6x *np, struct fnp6x_ring *r, unsigned int i,
 				  dma_addr_t dma)
@@ -5648,21 +6360,57 @@ static inline void fnp6x_rxd_fill(struct fnp6x *np, struct fnp6x_ring *r, unsign
 	r->wb[2 * i] = 0;
 	r->wb[2 * i + 1] = 0;
 	r->desc[2 * i] = cpu_to_le32(lower_32_bits(dma));
-	r->desc[2 * i + 1] = cpu_to_le32(np->addr_hi | FIELD_PREP(NP6X_RXD_LEN, np->rx_buf));
+	r->desc[2 * i + 1] = cpu_to_le32(np->addr_hi | FIELD_PREP(NP6X_RXD_LEN, r->blen[i]));
 }
 
-/* transmit entry i: descriptor (4 words) of the frame of port p */
+/* a frame for the ring: its port and the control bits of its descriptor (fnp6x_txp_next) */
+struct fnp6x_txd_ctx {
+	const struct fnp6x_port *p;
+	u32 ctl;
+};
+
+/* transmit entry i: descriptor (4 words) of the frame of port x->p */
 static inline void fnp6x_txd_fill(struct fnp6x *np, struct fnp6x_ring *r, unsigned int i,
-				  dma_addr_t dma, u32 len, const struct fnp6x_port *p)
+				  dma_addr_t dma, u32 len, const struct fnp6x_txd_ctx *x)
 {
-	fnp6x_txd(&r->desc[4 * i], lower_32_bits(dma), np->addr_hi, p->link, len, txd_stock);
+	fnp6x_txd(&r->desc[4 * i], lower_32_bits(dma), np->addr_hi, x->p->link, len, x->ctl);
+}
+
+/*
+ * Control bits of the next frame of port p, flen bytes (host tag not
+ * counted), VLAN tag added on the way out or not. Under np->tx_lock, the
+ * lock of the one transmit ring of all the ports: every caller of
+ * fnp6x_xmit_frame, whatever its CPU or its port, takes it before it posts
+ * a frame, so p->txp, p->txps, txp_mbps and txp_mult need no lock of
+ * their own.
+ * txd_prio_mbps 0: fnp6x_txd_ctl of the four settings, as before the meter.
+ */
+static inline u32 fnp6x_txp_next(struct fnp6x *np, struct fnp6x_port *p, unsigned int flen,
+				 bool vlan)
+{
+	unsigned int mbps = READ_ONCE(txd_prio_mbps);
+	bool fast;
+
+	if (likely(!mbps))
+		return fnp6x_txp_ctl(fnp6x_txd_ctl(txd_stock, txd_prio, txd_prio_renew, txd_qwait),
+				     false, false);
+	if (unlikely(mbps != np->txp_mbps)) {	/* the one division, once per rate */
+		np->txp_mbps = mbps;
+		np->txp_mult = fnp6x_txp_mult(mbps);
+	}
+	fast = fnp6x_txp_frame(&p->txp, &p->txps, ktime_get_ns(), np->txp_mult,
+			       READ_ONCE(txd_prio_burst), READ_ONCE(txd_prio_small),
+			       fnp6x_txp_wire(flen, vlan));
+	return fnp6x_txp_ctl(0, true, fast);
 }
 
 /* the shared ring helpers (npcommon-ring.h), compiled inline here */
 #define FNP_NP			struct fnp6x
 #define FNP_RING		struct fnp6x_ring
 #define FNP_RX_BUF		(np->rx_buf)
-#define FNP_TXD_CTX		const struct fnp6x_port *
+#define FNP_RX_LEN		fnp6x_rx_len(np)
+#define FNP_RX_GFP		(np->rx_gfp)
+#define FNP_TXD_CTX		const struct fnp6x_txd_ctx *
 #define fnp_hw_rxd_fill		fnp6x_rxd_fill
 #define fnp_hw_txd_fill		fnp6x_txd_fill
 #include "../npcommon/npcommon-ring.h"
@@ -5920,6 +6668,444 @@ static inline bool fnp6x_rx_mc_nogro(const struct sk_buff *skb)
 	return in && IN_DEV_MFORWARD(in);
 }
 
+/* ---------------------------------------------------------------- decrypted frames spread */
+/*
+ * (rx_dec_spread) A decrypted frame bypasses GRO, so the stack takes it
+ * frame by frame, and RPS sends it to cpus[reciprocal_scale(hash, len)] of
+ * the map of its receive queue: that may be the very CPU that polls the
+ * queue, and then one CPU both polls and runs the stack. Given the hash of
+ * the frame, the map and the CPU of the poll, returns a hash that makes
+ * RPS pick another online CPU of the map; the same hash when the map does
+ * not pick this CPU, holds one CPU only or no other online one. Each
+ * step adds 2^32 / len rounded up, less 1 when that lands two entries
+ * further on: exactly the next entry, every entry tried once. The result
+ * depends on the flow hash alone, so a flow keeps one CPU, in order.
+ * Never 0 (RPS ignores a hash of 0).
+ */
+static inline u32 fnp6x_rx_spread_hash(u32 hash, const u16 *cpus, unsigned int len, unsigned int cur)
+{
+	u32 step, h = hash;
+	unsigned int i, n, c;
+
+	if (!hash || len < 2)
+		return hash;
+	i = reciprocal_scale(hash, len);
+	if (cpus[i] != cur)
+		return hash;
+	step = U32_MAX / len + 1;
+	for (n = 1; n < len; n++) {
+		i = i + 1 == len ? 0 : i + 1;
+		h += step;
+		if (reciprocal_scale(h, len) != i)	/* one entry too far */
+			h--;
+		if (!h)		/* same entry as 0 */
+			h = 1;
+		c = cpus[i];
+		if (c != cur && cpu_online(c))
+			return h;
+	}
+	return hash;
+}
+
+/*
+ * (rx_dec_spread 2) A connection through a tunnel whose inbound SA the NP
+ * holds uses two receive queues: one for its decrypted frames, polled by a
+ * CPU, and one for its clear frames the other way (to be encrypted), polled
+ * by a CPU that may be another or the same. A clear frame runs the stack on
+ * the CPU that polls it when its device has no RPS map (the bridge of the
+ * switch, for one). Moving the decrypted frames off their own poll CPU alone
+ * may land them on that CPU. A small table, indexed by a hash of the
+ * connection that is the same both ways, notes the CPU that polled its last
+ * clear frame; RPS then sends a decrypted frame of the same connection to a
+ * CPU of the map that is neither its own poll CPU nor the noted one.
+ *
+ * Entry (u64, read and written whole): key (bits 63:32, 0 = none), time of
+ * the note in jiffies (bits 31:8, 24 bits), CPU + 1 (bits 7:0, 0 = free).
+ * A slot belongs to the connection that holds it while its entry is fresh:
+ * another connection on the same slot is not noted, so two connections on
+ * one slot never alternate. An entry is rewritten only when its CPU changes
+ * or half of its lifetime is gone, so that the clear frames of a connection
+ * do not write a shared line each.
+ */
+#define NP6X_PAIR_TBITS		24
+#define NP6X_PAIR_TMASK		((1u << NP6X_PAIR_TBITS) - 1)
+
+enum fnp6x_pair_note_res {
+	NP6X_PAIR_N_NONE,	/* nothing written (no key, same CPU and fresh) */
+	NP6X_PAIR_N_NEW,	/* a free or stale slot taken */
+	NP6X_PAIR_N_REFRESH,	/* same CPU, time renewed */
+	NP6X_PAIR_N_MOVE,	/* the connection's clear frames are polled by another CPU */
+	NP6X_PAIR_N_BUSY,	/* slot held by another live connection: not noted */
+};
+
+enum fnp6x_pair_pick_res {
+	NP6X_PAIR_P_KEEP,	/* RPS already picks a CPU out of the excluded ones */
+	NP6X_PAIR_P_OFF2,	/* moved off both poll CPUs */
+	NP6X_PAIR_P_OFF1,	/* moved off its own poll CPU only (no peer, or no third CPU) */
+	NP6X_PAIR_P_NONE,	/* no other online CPU in the map: unchanged */
+};
+
+static inline u32 fnp6x_pair_rol(u32 v, unsigned int r)
+{
+	return (v << r) | (v >> (32 - r));
+}
+
+static inline u32 fnp6x_pair_mix(u32 h, u32 k)
+{
+	k *= 0xcc9e2d51;
+	k = fnp6x_pair_rol(k, 15);
+	k *= 0x1b873593;
+	h ^= k;
+	h = fnp6x_pair_rol(h, 13);
+	return h * 5 + 0xe6546b64;
+}
+
+static inline u32 fnp6x_pair_word(const u8 *p)
+{
+	return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
+}
+
+/*
+ * Key of a connection from its network header (len bytes readable at p):
+ * protocol, addresses and ports, the two ends put in order first, so that
+ * both ways give the same key. TCP and UDP over IPv4 (not a fragment) or
+ * IPv6 (no extension header) only; 0 for any other frame. The link layer,
+ * a VLAN tag and the IPv6 flow label are left out (the flow hash of the
+ * kernel holds them, and they differ between the two ways). Never 0 for a
+ * frame it takes.
+ */
+static inline u32 fnp6x_pair_key(const u8 *p, unsigned int len, bool v6)
+{
+	const u8 *a, *b, *l4;
+	unsigned int alen, proto, i, pa, pb;
+	int c;
+	u32 h;
+
+	if (!v6) {
+		unsigned int ihl;
+
+		if (len < 20 || p[0] >> 4 != 4)
+			return 0;
+		ihl = (p[0] & 15) * 4;
+		if (ihl < 20 || len < ihl + 4 || (p[6] & 0x3f) || p[7])
+			return 0;
+		proto = p[9];
+		a = p + 12;
+		b = p + 16;
+		alen = 4;
+		l4 = p + ihl;
+	} else {
+		if (len < 44 || p[0] >> 4 != 6)
+			return 0;
+		proto = p[6];
+		a = p + 8;
+		b = p + 24;
+		alen = 16;
+		l4 = p + 40;
+	}
+	if (proto != 6 && proto != 17)	/* TCP, UDP */
+		return 0;
+	pa = (unsigned int)l4[0] << 8 | l4[1];
+	pb = (unsigned int)l4[2] << 8 | l4[3];
+	c = memcmp(a, b, alen);
+	if (c > 0 || (!c && pa > pb)) {
+		const u8 *t = a;
+		unsigned int u = pa;
+
+		a = b;
+		b = t;
+		pa = pb;
+		pb = u;
+	}
+	h = proto | alen << 8;
+	for (i = 0; i < alen; i += 4)
+		h = fnp6x_pair_mix(h, fnp6x_pair_word(a + i));
+	for (i = 0; i < alen; i += 4)
+		h = fnp6x_pair_mix(h, fnp6x_pair_word(b + i));
+	h = fnp6x_pair_mix(h, pa << 16 | pb);
+	h ^= h >> 16;
+	h *= 0x85ebca6b;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35;
+	h ^= h >> 16;
+	return h ? h : 1;
+}
+
+static inline u64 fnp6x_pair_ent(u32 key, u32 now, unsigned int cpu)
+{
+	return (u64)key << 32 | (u64)(now & NP6X_PAIR_TMASK) << 8 | (cpu + 1);
+}
+
+/* jiffies since the note of entry e, modulo 2^24 */
+static inline u32 fnp6x_pair_age(u64 e, u32 now)
+{
+	return (now - (u32)(e >> 8)) & NP6X_PAIR_TMASK;
+}
+
+/*
+ * (clear frame, NAPI) note that CPU cpu polled a frame of the connection
+ * key; stale = lifetime of an entry in jiffies (under 2^23).
+ */
+static inline enum fnp6x_pair_note_res fnp6x_pair_note(u64 *tab, u32 key, unsigned int cpu, u32 now, u32 stale)
+{
+	u64 *s = &tab[key & (NP6X_PAIR_SLOTS - 1)];
+	u64 e = READ_ONCE(*s);
+
+	if (!key || cpu > 254)
+		return NP6X_PAIR_N_NONE;
+	if ((u32)(e >> 32) == key && (e & 0xff)) {
+		if ((e & 0xff) == cpu + 1 && fnp6x_pair_age(e, now) < stale / 2)
+			return NP6X_PAIR_N_NONE;
+		WRITE_ONCE(*s, fnp6x_pair_ent(key, now, cpu));
+		return (e & 0xff) == cpu + 1 ? NP6X_PAIR_N_REFRESH : NP6X_PAIR_N_MOVE;
+	}
+	if ((e & 0xff) && fnp6x_pair_age(e, now) < stale)
+		return NP6X_PAIR_N_BUSY;
+	WRITE_ONCE(*s, fnp6x_pair_ent(key, now, cpu));
+	return NP6X_PAIR_N_NEW;
+}
+
+/* (decrypted frame, NAPI) the CPU noted for the connection key, -1 none or stale */
+static inline int fnp6x_pair_find(const u64 *tab, u32 key, u32 now, u32 stale)
+{
+	u64 e = READ_ONCE(tab[key & (NP6X_PAIR_SLOTS - 1)]);
+
+	if (!key || (u32)(e >> 32) != key || !(e & 0xff) || fnp6x_pair_age(e, now) >= stale)
+		return -1;
+	return (int)(e & 0xff) - 1;
+}
+
+static inline bool fnp6x_pair_excl(u32 excl, unsigned int c)
+{
+	return c < 32 && (excl >> c & 1);
+}
+
+/*
+ * As fnp6x_rx_spread_hash, with a set of CPUs to avoid (bits of excl):
+ * the hash unchanged when RPS picks a CPU out of the set, else the hash
+ * of the first next entry of the map out of the set and online; *ok false
+ * (hash unchanged) when there is none. Never 0.
+ */
+static inline u32 fnp6x_rx_spread_excl(u32 hash, const u16 *cpus, unsigned int len, u32 excl, bool *ok)
+{
+	u32 step, h = hash;
+	unsigned int i, n, c;
+
+	*ok = true;
+	i = reciprocal_scale(hash, len);
+	if (!fnp6x_pair_excl(excl, cpus[i]))
+		return hash;
+	step = U32_MAX / len + 1;
+	for (n = 1; n < len; n++) {
+		i = i + 1 == len ? 0 : i + 1;
+		h += step;
+		if (reciprocal_scale(h, len) != i)	/* one entry too far */
+			h--;
+		if (!h)		/* same entry as 0 */
+			h = 1;
+		c = cpus[i];
+		if (!fnp6x_pair_excl(excl, c) && cpu_online(c))
+			return h;
+	}
+	*ok = false;
+	return hash;
+}
+
+/*
+ * (rx_dec_spread 2) hash for a decrypted frame: RPS to a CPU of the map
+ * other than cur (its poll CPU) and peer (the CPU that polls the clear
+ * frames of its connection, -1 not known); failing that, other than cur;
+ * failing that, unchanged. A function of the flow hash, cur and peer only:
+ * a connection keeps one CPU while those stay.
+ */
+static inline u32 fnp6x_rx_pair_hash(u32 hash, const u16 *cpus, unsigned int len, unsigned int cur, int peer,
+				     enum fnp6x_pair_pick_res *how)
+{
+	bool ok;
+	u32 h;
+
+	*how = NP6X_PAIR_P_KEEP;
+	if (!hash || len < 2 || cur >= 32)
+		return hash;
+	if (peer >= 0 && peer < 32 && (unsigned int)peer != cur) {
+		h = fnp6x_rx_spread_excl(hash, cpus, len, 1u << cur | 1u << peer, &ok);
+		if (ok) {
+			if (h != hash)
+				*how = NP6X_PAIR_P_OFF2;
+			return h;
+		}
+	}
+	h = fnp6x_rx_spread_excl(hash, cpus, len, 1u << cur, &ok);
+	if (!ok)
+		*how = NP6X_PAIR_P_NONE;
+	else if (h != hash)
+		*how = NP6X_PAIR_P_OFF1;
+	return h;
+}
+
+/*
+ * (rx_dec_spread 2) Gate of the clear frames: they are noted only while a
+ * decrypted frame was seen on the NP in the last stale jiffies (seen, the
+ * jiffies of one of them). With no tunnel in use, a clear frame then costs
+ * the read of seen and nothing else: its headers are not read, the table is
+ * not touched. The decrypted frames rewrite seen only when the gate is
+ * closed or half of its lifetime is gone: the gate stays open while they
+ * come, and closes stale / 2 to stale jiffies after the last one.
+ */
+static inline bool fnp6x_pair_gate_open(unsigned long seen, unsigned long now, unsigned long stale)
+{
+	return now - seen < stale;
+}
+
+/* (decrypted frame) open or renew the gate; true when seen was written */
+static inline bool fnp6x_pair_gate_mark(unsigned long *seen, unsigned long now, unsigned long stale)
+{
+	if (now - READ_ONCE(*seen) < stale / 2)
+		return false;
+	WRITE_ONCE(*seen, now);
+	return true;
+}
+/* ---------------------------------------------------------------- end decrypted frames spread */
+
+np6x_tune(rx_dec_spread, 2, 1, 2, true,
+	  "1 = a decrypted frame whose RPS CPU is the CPU polling its queue gets a flow hash that picks another CPU of the RPS map of its device, kept for the whole flow; 2 = also off the CPU that polls the clear frames of the same connection, those noted only while decrypted frames come (default 2; 0: RPS as is; writable, read at each frame)");
+
+#if defined(CONFIG_XFRM) && defined(CONFIG_RPS)
+#define NP6X_PAIR_STALE		(5 * HZ)	/* lifetime of an entry of the table of connections */
+static_assert(NP6X_PAIR_STALE < (1u << (NP6X_PAIR_TBITS - 1)));
+
+/* (rx_dec_spread 2) counters, each CPU its own */
+struct fnp6x_pair_pc {
+	u64 n_new, n_refresh, n_move, n_busy, f_hit, f_miss, f_nokey, p_keep, p_off2, p_off1, p_none, d_set, d_chg;
+	u64 g_mark;	/* writes of the gate of the clear frames */
+};
+static DEFINE_PER_CPU(struct fnp6x_pair_pc, fnp6x_pair_pc);
+
+/* the key of the connection of a frame whose data starts at its network header, 0 none */
+static u32 fnp6x_rx_pair_key(const struct sk_buff *skb)
+{
+	if (skb->protocol == htons(ETH_P_IP))
+		return fnp6x_pair_key(skb->data, skb_headlen(skb), false);
+	if (skb->protocol == htons(ETH_P_IPV6))
+		return fnp6x_pair_key(skb->data, skb_headlen(skb), true);
+	return 0;
+}
+
+/* (rx_dec_spread 2) NAPI, a clear frame: note the CPU that polls it */
+static void fnp6x_rx_pair_note(struct fnp6x *np, const struct sk_buff *skb)
+{
+	u32 key = fnp6x_rx_pair_key(skb);
+
+	if (!key)
+		return;
+	switch (fnp6x_pair_note(np->pair_tab, key, smp_processor_id(), (u32)jiffies, NP6X_PAIR_STALE)) {
+	case NP6X_PAIR_N_NEW:
+		/* a connection takes the slot: the CPU of its decrypted frames not known yet */
+		WRITE_ONCE(np->pair_dcpu[key & (NP6X_PAIR_SLOTS - 1)], 0);
+		this_cpu_inc(fnp6x_pair_pc.n_new);
+		break;
+	case NP6X_PAIR_N_REFRESH:
+		this_cpu_inc(fnp6x_pair_pc.n_refresh);
+		break;
+	case NP6X_PAIR_N_MOVE:
+		this_cpu_inc(fnp6x_pair_pc.n_move);
+		break;
+	case NP6X_PAIR_N_BUSY:
+		this_cpu_inc(fnp6x_pair_pc.n_busy);
+		break;
+	default:
+		break;
+	}
+}
+
+/* (rx_dec_spread 2) NAPI, under RCU, a decrypted frame: hash for RPS off its poll CPU and its peer's */
+static void fnp6x_rx_pair(struct fnp6x *np, struct sk_buff *skb, const struct rps_map *map, unsigned int cur)
+{
+	enum fnp6x_pair_pick_res how;
+	u32 key = fnp6x_rx_pair_key(skb), hash = skb_get_hash(skb), h;
+	int peer = -1;
+
+	if (!key) {
+		this_cpu_inc(fnp6x_pair_pc.f_nokey);
+	} else {
+		/* a connection the table can hold: its clear frames are noted from now on */
+		if (fnp6x_pair_gate_mark(&np->pair_dec_seen, jiffies, NP6X_PAIR_STALE))
+			this_cpu_inc(fnp6x_pair_pc.g_mark);
+		peer = fnp6x_pair_find(np->pair_tab, key, (u32)jiffies, NP6X_PAIR_STALE);
+		if (peer < 0)
+			this_cpu_inc(fnp6x_pair_pc.f_miss);
+		else
+			this_cpu_inc(fnp6x_pair_pc.f_hit);
+	}
+	h = fnp6x_rx_pair_hash(hash, map->cpus, map->len, cur, peer, &how);
+	switch (how) {
+	case NP6X_PAIR_P_OFF2:
+		this_cpu_inc(fnp6x_pair_pc.p_off2);
+		break;
+	case NP6X_PAIR_P_OFF1:
+		this_cpu_inc(fnp6x_pair_pc.p_off1);
+		break;
+	case NP6X_PAIR_P_NONE:
+		this_cpu_inc(fnp6x_pair_pc.p_none);
+		break;
+	default:
+		this_cpu_inc(fnp6x_pair_pc.p_keep);
+		break;
+	}
+	if (peer >= 0 && h) {
+		/* the CPU RPS gets for the connection, written only when it changes */
+		u8 *d = &np->pair_dcpu[key & (NP6X_PAIR_SLOTS - 1)];
+		u8 t = map->cpus[reciprocal_scale(h, map->len)] + 1, o = READ_ONCE(*d);
+
+		if (o != t) {
+			if (o)
+				this_cpu_inc(fnp6x_pair_pc.d_chg);
+			else
+				this_cpu_inc(fnp6x_pair_pc.d_set);
+			WRITE_ONCE(*d, t);
+		}
+	}
+	if (h != hash)
+		__skb_set_sw_hash(skb, h, skb->l4_hash);
+}
+
+/* (rx_dec_spread) NAPI, under RCU: read-only use of the RPS map of the receive queue */
+static void fnp6x_rx_spread(struct fnp6x *np, struct sk_buff *skb, unsigned int mode)
+{
+	const struct net_device *dev = skb->dev;
+	const struct netdev_rx_queue *rxq = dev->_rx;
+	const struct rps_map *map;
+	unsigned int cur = smp_processor_id();
+	u32 hash, h;
+
+	if (skb_rx_queue_recorded(skb)) {
+		u16 q = skb_get_rx_queue(skb);
+
+		if (q >= dev->real_num_rx_queues)
+			return;
+		rxq += q;
+	}
+	map = rcu_dereference(rxq->rps_map);
+	if (!map || map->len < 2)
+		return;
+	skb_reset_network_header(skb);	/* as RPS does before it hashes */
+	if (mode == 2) {
+		fnp6x_rx_pair(np, skb, map, cur);
+		return;
+	}
+	hash = skb_get_hash(skb);
+	h = fnp6x_rx_spread_hash(hash, map->cpus, map->len, cur);
+	if (h == hash) {
+		if (hash && map->cpus[reciprocal_scale(hash, map->len)] == cur)
+			np->ips_rx_noalt++;
+		return;
+	}
+	__skb_set_sw_hash(skb, h, skb->l4_hash);
+	if (cur < NP6X_SPREAD_NCPU)
+		np->ips_rx_shift[cur]++;
+}
+#endif
+
 /*
  * (NAPI): GRO, or the stack at once for a frame with a secpath (decrypted
  * by the NP). The GRO list compares no secpath (net/core/gro.c): a clear
@@ -5928,12 +7114,25 @@ static inline bool fnp6x_rx_mc_nogro(const struct sk_buff *skb)
  */
 static void fnp6x_rx_gro(struct fnp6x *np, struct napi_struct *napi, struct sk_buff *skb)
 {
+#if defined(CONFIG_XFRM) && defined(CONFIG_RPS)
+	unsigned int spread = READ_ONCE(rx_dec_spread);
+#endif
 #ifdef CONFIG_XFRM
 	if (unlikely(skb_sec_path(skb))) {
 		np->ips_rx_nogro++;
+#ifdef CONFIG_RPS
+		if (spread)
+			fnp6x_rx_spread(np, skb, spread);
+#endif
 		netif_receive_skb(skb);
 		return;
 	}
+#endif
+#if defined(CONFIG_XFRM) && defined(CONFIG_RPS)
+	/* (rx_dec_spread 2) a clear frame, while decrypted frames come */
+	if (unlikely(spread == 2) &&
+	    fnp6x_pair_gate_open(READ_ONCE(np->pair_dec_seen), jiffies, NP6X_PAIR_STALE))
+		fnp6x_rx_pair_note(np, skb);
 #endif
 	napi_gro_receive(napi, skb);
 }
@@ -6016,40 +7215,91 @@ static bool fnp6x_rx_vid_hw(struct fnp6x *np, const struct sk_buff *skb, u16 pvi
 	return test_bit(fnp6x_vl_rx_vid(tagged, tci, pvid), np->vl_hwvid);
 }
 
-/* slot of the source MAC <mac> in swdev_face_map, and its key */
-static u64 *fnp6x_face_slot(struct fnp6x *np, const u8 *mac, u64 *key)
+/* set of the source MAC <mac> in swdev_face_map, and its key */
+static struct fnp6x_face_set *fnp6x_face_slot(struct fnp6x *np, const u8 *mac, u64 *key)
 {
 	*key = ether_addr_to_u64(mac) << 16;
 	return &np->swdev_face_map[hash_64(*key, NP6X_FACE_MAP_BITS)];
 }
 
-/* <mac> seen behind board port <idx>; the slot written only if it changes */
+/* the way of <mac> in the face map (key | board port index + 1), 0 if none */
+static u64 fnp6x_face_find(struct fnp6x *np, const u8 *mac)
+{
+	struct fnp6x_face_set *set;
+	unsigned int w;
+	u64 key, v;
+
+	set = fnp6x_face_slot(np, mac, &key);
+	for (w = 0; w < NP6X_FACE_WAYS; w++) {
+		v = READ_ONCE(set->way[w]);
+		if (v && (v & ~0xffffULL) == key)
+			return v;
+	}
+	return 0;
+}
+
+/*
+ * <mac> seen behind board port <idx>: its way rewritten if the port
+ * changes, else a free way, else the way of the set's turn (counted
+ * face_evict). Two receive paths learning at once may leave the same MAC
+ * twice in a set: the first way is kept, the twin cleared here.
+ */
 static void fnp6x_face_learn(struct fnp6x *np, const u8 *mac, unsigned int idx)
 {
-	u64 key, *slot;
+	unsigned int w, hit = NP6X_FACE_WAYS, spare = NP6X_FACE_WAYS;
+	struct fnp6x_face_set *set;
+	u64 key, v, hv = 0;
 
 	if (is_multicast_ether_addr(mac) || idx >= NP6X_NR_BOARD_PORTS)
 		return;
-	slot = fnp6x_face_slot(np, mac, &key);
-	if (READ_ONCE(*slot) != (key | (idx + 1)))
-		WRITE_ONCE(*slot, key | (idx + 1));
+	set = fnp6x_face_slot(np, mac, &key);
+	for (w = 0; w < NP6X_FACE_WAYS; w++) {
+		v = READ_ONCE(set->way[w]);
+		if (!v) {
+			if (spare == NP6X_FACE_WAYS)
+				spare = w;
+		} else if ((v & ~0xffffULL) != key) {
+			continue;
+		} else if (hit == NP6X_FACE_WAYS) {
+			hit = w;
+			hv = v;
+		} else {
+			WRITE_ONCE(set->way[w], 0);
+		}
+	}
+	if (hit < NP6X_FACE_WAYS) {
+		if (hv != (key | (idx + 1)))
+			WRITE_ONCE(set->way[hit], key | (idx + 1));
+		return;
+	}
+	if (spare == NP6X_FACE_WAYS) {
+		spare = READ_ONCE(set->next) % NP6X_FACE_WAYS;
+		WRITE_ONCE(set->next, (spare + 1) % NP6X_FACE_WAYS);
+		np->swdev_face_evict++;
+	}
+	WRITE_ONCE(set->way[spare], key | (idx + 1));
 }
 
-/* <mac> no longer behind board port <idx> */
+/* <mac> no longer behind board port <idx>: its way freed */
 static void fnp6x_face_forget(struct fnp6x *np, const u8 *mac, unsigned int idx)
 {
-	u64 key, *slot = fnp6x_face_slot(np, mac, &key);
+	struct fnp6x_face_set *set;
+	unsigned int w;
+	u64 key;
 
-	if (READ_ONCE(*slot) == (key | (idx + 1)))
-		WRITE_ONCE(*slot, 0);
+	set = fnp6x_face_slot(np, mac, &key);
+	for (w = 0; w < NP6X_FACE_WAYS; w++)
+		if (READ_ONCE(set->way[w]) == (key | (idx + 1)))
+			WRITE_ONCE(set->way[w], 0);
 }
 
 static void fnp6x_face_clear(struct fnp6x *np)
 {
-	unsigned int i;
+	unsigned int i, w;
 
 	for (i = 0; i < NP6X_FACE_MAP_N; i++)
-		WRITE_ONCE(np->swdev_face_map[i], 0);
+		for (w = 0; w < NP6X_FACE_WAYS; w++)
+			WRITE_ONCE(np->swdev_face_map[i].way[w], 0);
 }
 
 /* the face map is kept: relay of the face, or a member with an egress mirror (tx_mirror_face) */
@@ -6134,6 +7384,39 @@ static void fnp6x_rx_fin_count(struct fnp6x *np, const struct sk_buff *skb, bool
 }
 
 /*
+ * Flow hash of a frame delivered to a DSA conduit (a port of the NP with a
+ * switch behind it), called after eth_type_trans. The switch's tag of such
+ * a frame is out of line (put back from the host tag) and its protocol is
+ * ETH_P_XDSA: the flow dissector of the kernel takes the out-of-line tag,
+ * then stops at ETH_P_XDSA (its DSA step only runs for a tag in line), so
+ * that RPS, GRO and the qdiscs would see a single hash per ingress port of
+ * the switch. Here the frame behind the tag is dissected as the kernel
+ * dissects that of any other device (flow_keys_dissector, the flow label
+ * of IPv6 ending it), from its own EtherType: a client's tag in line is
+ * part of the key, the switch's tag is not; a fragment is hashed on its
+ * addresses only, as the kernel does. The linear head alone is read. A
+ * frame that is not IPv4 or IPv6, a frame whose switch's tag stays in line
+ * (the kernel's DSA step dissects it) and the frames of any other device
+ * are left to the kernel. The hash, once set, stays with the frame through
+ * the tagger to the user port: all the frames of a flow go to one CPU.
+ */
+static __always_inline void fnp6x_rx_conduit_hash(struct sk_buff *skb)
+{
+	struct flow_keys keys;
+
+	if (likely(!netdev_uses_dsa(skb->dev)) || !skb_vlan_tag_present(skb))
+		return;
+	memset(&keys, 0, sizeof(keys));
+	__skb_flow_dissect(dev_net(skb->dev), NULL, &flow_keys_dissector, &keys, skb->data,
+			   eth_hdr(skb)->h_proto, 0, skb_headlen(skb),
+			   FLOW_DISSECTOR_F_STOP_AT_FLOW_LABEL);
+	if (keys.control.addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
+	    keys.control.addr_type != FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+		return;
+	__skb_set_sw_hash(skb, flow_hash_from_keys(&keys), flow_keys_have_l4(&keys));
+}
+
+/*
  * swdev_foreign_keep, a port out of the NP in the bridge of the VS: a frame
  * of the face (what the NP floods: broadcast, multicast, unknown unicast,
  * its ingress port not given by the descriptor) is delivered on the member
@@ -6150,14 +7433,14 @@ static bool fnp6x_face_relay(struct fnp6x *np, struct napi_struct *napi, struct 
 {
 	struct fnp6x_port *q = NULL;
 	unsigned int i;
-	u64 key, v;
 	u16 vid = 0;
+	u64 v;
 
 	if (skb->len < ETH_HLEN)
 		return false;
-	v = READ_ONCE(*fnp6x_face_slot(np, skb->data + ETH_ALEN, &key));
+	v = fnp6x_face_find(np, skb->data + ETH_ALEN);
 	i = v & 0xffff;
-	if ((v & ~0xffffULL) == key && i && i <= NP6X_NR_BOARD_PORTS)
+	if (i && i <= NP6X_NR_BOARD_PORTS)
 		q = READ_ONCE(np->port[i - 1]);
 	if (!q || !q->ndev || !netif_running(q->ndev) || !fnp6x_swdev_rx_mark(np, q))
 		goto miss;
@@ -6176,6 +7459,7 @@ static bool fnp6x_face_relay(struct fnp6x *np, struct napi_struct *napi, struct 
 	skb->offload_fwd_mark = 1;
 	np->swdev_face_port++;
 	skb->protocol = eth_type_trans(skb, q->ndev);
+	fnp6x_rx_conduit_hash(skb);
 	fnp6x_rx_fin_count(np, skb, false, FNP6X_RXFIN_RELAY);
 	if (fnp6x_rx_mc_nogro(skb))
 		netif_receive_skb(skb);
@@ -6548,6 +7832,7 @@ static bool fnp6x_rx_deliver(struct fnp6x *np, struct napi_struct *napi, struct 
 		fnp6x_swtr_port_mark(np, p->idx);
 	}
 	skb->protocol = eth_type_trans(skb, p->ndev);
+	fnp6x_rx_conduit_hash(skb);
 	if (np->rx_nq > 1) {	/* several NAPI on several CPUs */
 		DEV_STATS_INC(p->ndev, rx_packets);
 		DEV_STATS_ADD(p->ndev, rx_bytes, skb->len);
@@ -6587,7 +7872,7 @@ static int fnp6x_rx_ring(struct fnp6x *np, struct fnp6x_ring *r, int budget)
 
 	while (done < budget) {
 		unsigned int i = r->head;
-		u32 w0, w1, len;
+		u32 w0, w1, len, blen;
 		struct sk_buff *skb;
 
 		w1 = le32_to_cpu(READ_ONCE(r->wb[2 * i + 1]));
@@ -6597,19 +7882,20 @@ static int fnp6x_rx_ring(struct fnp6x *np, struct fnp6x_ring *r, int budget)
 		w0 = le32_to_cpu(r->wb[2 * i]);
 		len = FIELD_GET(NP6X_RXD_LEN, w1);
 		skb = r->skb[i];
+		blen = r->blen[i];
 		r->skb[i] = NULL;
 		r->wb[2 * i] = 0;
 		r->wb[2 * i + 1] = 0;
 		r->head = (i + 1) % r->size;
 		done++;
 		if (skb)
-			dma_unmap_single(np->dev, r->buf[i], np->rx_buf, DMA_FROM_DEVICE);
+			dma_unmap_single(np->dev, r->buf[i], blen, DMA_FROM_DEVICE);
 
 		if (!skb || (w0 & NP6X_WB_MSG) || r->drop_seg || !(w1 & NP6X_WB_EOP) ||
-		    len <= NP6X_HTAG_LEN + ETH_HLEN || len > np->rx_buf) {
+		    len <= NP6X_HTAG_LEN + ETH_HLEN || len > blen) {
 			if (w0 & NP6X_WB_MSG) {
 				np->rx_msg++;
-				if (skb && len && len <= np->rx_buf) {
+				if (skb && len && len <= blen) {
 					spin_lock(&np->mcap_lock);
 					memcpy(np->mcap, skb->data, min_t(u32, len, sizeof(np->mcap)));
 					np->mcap_len = len;
@@ -6712,6 +7998,22 @@ static unsigned int fnp6x_tx_free(struct fnp6x_ring *r)
 	return fnp_ring_room(r);
 }
 
+/*
+ * entries of the host TX ring done up to @hw released, the command slots
+ * among them unmarked (same bound as fnp_tx_reclaim); under tx_lock
+ */
+static bool fnp6x_tx_reclaim(struct fnp6x *np, struct fnp6x_ring *r, unsigned int hw)
+{
+	unsigned int i;
+
+	if (r->size <= NP6X_TXQ_SIZE && hw < r->size &&
+	    (hw + r->size - r->head) % r->size <= (r->tail + r->size - r->head) % r->size)
+		for (i = r->head; i != hw; i = (i + 1) % r->size)
+			if (__test_and_clear_bit(i, np->tx_cmd_map))
+				WRITE_ONCE(np->tx_cmd_done, np->tx_cmd_done + 1);
+	return fnp_tx_reclaim(np, r, hw);
+}
+
 static void fnp6x_tx_clean(struct fnp6x *np)
 {
 	struct fnp6x_ring *r = &np->tx;
@@ -6720,7 +8022,7 @@ static void fnp6x_tx_clean(struct fnp6x *np)
 
 	spin_lock(&np->tx_lock);
 	hw = le32_to_cpu(READ_ONCE(r->wb[0])) & 0xffff;
-	woke = fnp_tx_reclaim(np, r, hw);
+	woke = fnp6x_tx_reclaim(np, r, hw);
 	spin_unlock(&np->tx_lock);
 	if (woke && READ_ONCE(np->running))
 		for (i = 0; i < NP6X_NR_BOARD_PORTS; i++)
@@ -6744,7 +8046,7 @@ static void fnp6x_tx_clean_try(struct fnp6x *np)
 	hw = le32_to_cpu(READ_ONCE(r->wb[0])) & 0xffff;
 	if (hw == READ_ONCE(r->head) || !spin_trylock(&np->tx_lock))
 		return;
-	woke = fnp_tx_reclaim(np, r, le32_to_cpu(READ_ONCE(r->wb[0])) & 0xffff);
+	woke = fnp6x_tx_reclaim(np, r, le32_to_cpu(READ_ONCE(r->wb[0])) & 0xffff);
 	spin_unlock(&np->tx_lock);
 	if (woke && READ_ONCE(np->running))
 		for (i = 0; i < NP6X_NR_BOARD_PORTS; i++)
@@ -7608,11 +8910,28 @@ static int fnp6x_rxq_init_tr255(struct fnp6x *np)
 }
 
 /*
+ * the port LIF lines of the sequence file have run: the file played to
+ * its end at probe, or its lines after rx_enable to their end
+ * (fnp6x_hwinit_tail); without them the port LIFs 64.. hold what the
+ * SRAM holds
+ */
+static bool fnp6x_rxq_plif_ran(const struct fnp6x *np)
+{
+	if (np->hwi_file <= 0 || np->hwi_fallback)
+		return false;
+	if (np->hwi_st.state == NP6X_SEQ_ST_OK)
+		return true;
+	return np->hwi_tail && np->hwi_tail_st.state == NP6X_SEQ_ST_OK;
+}
+
+/*
  * srctgtact of the port LIFs 64..64+nports-1 (every port of the
  * board), fwd_tgtp 1 -> 0xff (rx_nq_init bit 1), once trunkcfg[255] reads back and the lines after rx_enable have
  * run (probe, after fnp6x_hwinit_tail), under swdev_lock. An entry not at
  * fwd_tgtp 1 is left; the first error stops (what is written stays, put
- * back at a stop).
+ * back at a stop). Nothing read or written when the port LIF lines of the
+ * sequence file did not run (fnp6x_rxq_plif_ran): these entries were
+ * never set up.
  */
 static int fnp6x_rxq_init_tgtp(struct fnp6x *np)
 {
@@ -7622,6 +8941,11 @@ static int fnp6x_rxq_init_tgtp(struct fnp6x *np)
 	if (np->rx_nq <= 1 || np->rqi_nop != 1 || np->rqi_ndone != 1 || np->rqi_err ||
 	    !(rx_nq_init & NP6X_RXNQ_INIT_TGTP))
 		return 0;
+	if (!fnp6x_rxq_plif_ran(np)) {
+		dev_info(np->dev, "rxq: no port LIF line of the sequence file ran: srctgtact[%u..%u] not read\n",
+			 NP6X_RXNQ_PLIF0, NP6X_RXNQ_PLIF0 + np->bd->nports - 1);
+		return 0;
+	}
 	mutex_lock(&np->swdev_lock);
 	for (k = 0; k < np->bd->nports && np->rqi_nop < NP6X_RXNQ_INIT_OPS; k++) {
 		struct fnp6x_rxq_op *op = &np->rqi_op[np->rqi_nop];
@@ -7746,6 +9070,31 @@ static u32 fnp6x_tx_inflight(struct fnp6x *np)
 		return 0;
 	return fnp6x_ring_inflight(le32_to_cpu(READ_ONCE(r->wb[0])) & 0xffff,
 				   READ_ONCE(r->tail), r->size);
+}
+
+/* engine commands in flight on the host TX ring (posted, not yet reclaimed), no lock */
+static u32 fnp6x_tx_cmds(struct fnp6x *np)
+{
+	return bitmap_weight(np->tx_cmd_map, NP6X_TXQ_SIZE);
+}
+
+/*
+ * what the in-flight bounds of the commands count: the commands (the engine
+ * backlog), or (ft_guard_cmds 0) every entry, the frames of the host too
+ */
+static u32 fnp6x_tx_guard_n(struct fnp6x *np)
+{
+	return READ_ONCE(ft_guard_cmds) ? fnp6x_tx_cmds(np) : fnp6x_tx_inflight(np);
+}
+
+/* the host TX ring cleaned from process context */
+static void fnp6x_tx_clean_bh(struct fnp6x *np)
+{
+	if (!READ_ONCE(np->running) || !np->tx.started)
+		return;
+	local_bh_disable();
+	fnp6x_tx_clean(np);
+	local_bh_enable();
 }
 
 /*
@@ -8620,7 +9969,7 @@ static unsigned int fnp6x_tx_face(struct fnp6x *np, const struct fnp6x_port *p,
 	unsigned int forced = READ_ONCE(tx_vs_face);
 	u16 egm = READ_ONCE(np->mirhw.txegm);
 	bool mir = false, bc = false;
-	u64 key, v;
+	u64 v;
 	int oid;
 
 	if (!forced) {
@@ -8661,8 +10010,8 @@ static unsigned int fnp6x_tx_face(struct fnp6x *np, const struct fnp6x_port *p,
 	}
 	if (!mir)
 		return NP6X_TXF_NONE;
-	v = READ_ONCE(*fnp6x_face_slot(np, skb->data, &key));
-	if ((v & ~0xffffULL) != key)
+	v = fnp6x_face_find(np, skb->data);
+	if (!v)
 		return NP6X_TXF_UNKNOWN;
 	if ((v & 0xffff) != (u64)p->idx + 1)
 		return NP6X_TXF_OTHER;
@@ -8685,6 +10034,7 @@ static netdev_tx_t fnp6x_xmit_frame(struct fnp6x *np, struct fnp6x_port *p, stru
 {
 	struct net_device *ndev = p->ndev;
 	struct fnp6x_ring *r = &np->tx;
+	struct fnp6x_txd_ctx x = { .p = p };
 	unsigned int i, len, c, f, vp = 0, lif = p->lif;
 	u16 tci = 0, it;
 	dma_addr_t dma;
@@ -8765,7 +10115,7 @@ static netdev_tx_t fnp6x_xmit_frame(struct fnp6x *np, struct fnp6x_port *p, stru
 		dma_unmap_single(np->dev, dma, len, DMA_TO_DEVICE);
 		goto drop;
 	}
-	if (fnp6x_tx_free(r) < 1) {
+	if (fnp6x_tx_free(r) < NP6X_TX_CMD_RESERVE) {
 		netif_stop_queue(ndev);
 		np->tx_stop++;
 		spin_unlock_bh(&np->tx_lock);
@@ -8777,7 +10127,9 @@ static netdev_tx_t fnp6x_xmit_frame(struct fnp6x *np, struct fnp6x_port *p, stru
 		np->tx_busy++;
 		return NETDEV_TX_BUSY;
 	}
-	i = fnp_tx_put(np, r, skb, dma, len, p);
+	/* past the room check: a frame given back to the stack takes no token */
+	x.ctl = fnp6x_txp_next(np, p, len - NP6X_HTAG_LEN, tci);
+	i = fnp_tx_put(np, r, skb, dma, len, &x);
 	wmb();
 	fnp6x_doorbell(np, r);
 	np->tx_frames++;
@@ -8786,7 +10138,7 @@ static netdev_tx_t fnp6x_xmit_frame(struct fnp6x *np, struct fnp6x_port *p, stru
 	if (c & NP6X_FC_IP6)
 		fnp6x_v6_log(np, p, true, skb->data + NP6X_HTAG_LEN, len - NP6X_HTAG_LEN, c,
 			     (const __le32 *)&r->desc[4 * i]);
-	if (fnp6x_tx_free(r) < 1) {
+	if (fnp6x_tx_free(r) < NP6X_TX_CMD_RESERVE) {
 		netif_stop_queue(ndev);
 		np->tx_stop++;
 	}
@@ -8863,6 +10215,36 @@ static const struct fnp6x_lag_ev *fnp6x_lag_ev_at(const struct fnp6x_lag *g, uns
 
 /* ------------------------------------------------------------ link poll */
 
+static bool fnp6x_xlink_poll(struct fnp6x *np, struct fnp6x_port *p);
+static int fnp6x_xlink_open(struct fnp6x *np, struct fnp6x_port *p);
+static int fnp6x_nway_reset(struct net_device *ndev);
+
+/*
+ * Ports on an SGMII lane of their own (np->bd->sgmii: 100F dmz, mgmt):
+ * their PHY may not be a Marvell one, whose register 17 gives the speed.
+ * Its identifier is read once, at the first link up; not Marvell = speed
+ * and duplex from the clause 22 registers (fnp6x_phy_std_speed). Every
+ * other port keeps register 17, its identifier not read. A failed read is
+ * not kept: the clause 22 registers this time, the identifier read again
+ * at the next link up.
+ */
+static bool fnp6x_phy_std(struct fnp6x *np, struct fnp6x_port *p)
+{
+	int id1;
+
+	if (!p->phy_std) {
+		if (!(np->bd->sgmii & BIT(p->idx))) {
+			p->phy_std = -1;
+		} else {
+			id1 = fnp6x_mdio_read(np, p->bus, p->mdc_pin, p->phy, MII_PHYSID1);
+			if (id1 < 0)
+				return true;
+			p->phy_std = fnp6x_phy_id_marvell(id1) ? -1 : 1;
+		}
+	}
+	return p->phy_std > 0;
+}
+
 static void fnp6x_link_work(struct work_struct *w)
 {
 	struct fnp6x *np = container_of(to_delayed_work(w), struct fnp6x, link_work);
@@ -8879,7 +10261,8 @@ static void fnp6x_link_work(struct work_struct *w)
 			continue;
 		any = true;
 		if (p->phy < 0) {
-			if (!netif_carrier_ok(p->ndev))
+			/* the 10G link with xaui_check: carrier from the lock of its lanes */
+			if (!fnp6x_xlink_poll(np, p) && !netif_carrier_ok(p->ndev))
 				netif_carrier_on(p->ndev);
 			continue;
 		}
@@ -8909,26 +10292,46 @@ static void fnp6x_link_work(struct work_struct *w)
 			fnp6x_phy_diag_log(np, p, "poll");
 		}
 		if (link != netif_carrier_ok(p->ndev)) {
-			int ssr = -1;
+			int ssr = -1, r[5] = { -1, -1, -1, -1, -1 };
+			bool std = false;
 
 			/* before the carrier, the notifier events come after it */
 			fnp6x_lag_ev(np, NP6X_LEV_CARRIER, i, link, bmsr & 0xffff, 0, 0);
 			if (link) {
 				/* speed and duplex before the carrier: the netdev trigger reads them then */
 				p->fiber = fib >= 0;
-				ssr = p->fiber ? fib :
-				      fnp6x_mdio_read(np, p->bus, p->mdc_pin, p->phy, NP6X_PHY_SSR);
-				p->speed = fnp6x_phy_ssr_speed(ssr);
-				p->duplex = fnp6x_phy_ssr_full(ssr);
+				std = !p->fiber && fnp6x_phy_std(np, p);
+				if (std) {
+					static const u8 reg[5] = { MII_BMCR, MII_ADVERTISE, MII_LPA,
+								   MII_CTRL1000, MII_STAT1000 };
+					unsigned int j;
+
+					for (j = 0; j < ARRAY_SIZE(reg); j++)
+						r[j] = fnp6x_mdio_read(np, p->bus, p->mdc_pin, p->phy,
+								       reg[j]);
+					p->speed = fnp6x_phy_std_speed(r[0], bmsr, r[1], r[2], r[3], r[4],
+								       &p->duplex);
+				} else {
+					ssr = p->fiber ? fib :
+					      fnp6x_mdio_read(np, p->bus, p->mdc_pin, p->phy, NP6X_PHY_SSR);
+					p->speed = fnp6x_phy_ssr_speed(ssr);
+					p->duplex = fnp6x_phy_ssr_full(ssr);
+				}
 				netif_carrier_on(p->ndev);
 			} else {
 				netif_carrier_off(p->ndev);
 				p->speed = 0;
 			}
-			netdev_info(p->ndev, "link %s (bmsr %#x, ssr %#x: %d Mbit/s%s)%s\n",
-				    link ? "up" : "down", bmsr, ssr & 0xffff, p->speed,
-				    p->speed ? (p->duplex ? " full" : " half") : "",
-				    link && p->fiber ? " fibre side" : "");
+			if (std)
+				netdev_info(p->ndev, "link up (bmsr %#x, bmcr %#x adv %#x lpa %#x ctrl1000 %#x stat1000 %#x: %d Mbit/s%s)\n",
+					    bmsr, r[0] & 0xffff, r[1] & 0xffff, r[2] & 0xffff,
+					    r[3] & 0xffff, r[4] & 0xffff, p->speed,
+					    p->speed ? (p->duplex ? " full" : " half") : "");
+			else
+				netdev_info(p->ndev, "link %s (bmsr %#x, ssr %#x: %d Mbit/s%s)%s\n",
+					    link ? "up" : "down", bmsr, ssr & 0xffff, p->speed,
+					    p->speed ? (p->duplex ? " full" : " half") : "",
+					    link && p->fiber ? " fibre side" : "");
 			if (p->bp->lan_bus) {
 				unsigned int blk = NP6X_PCS_LAN_BLK, lane;
 
@@ -9009,6 +10412,54 @@ static void fnp6x_diag(struct fnp6x *np, struct seq_file *m)
 			   fnp6x_rd(np, b + NP6X_PQ_DBG0),
 			   fnp6x_rd(np, b + NP6X_PQ_DBG0 + 8), fnp6x_rd(np, b + NP6X_PQ_DBG0 + 16));
 	}
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+	/*
+	 * board with a 10G link: MAC port 6 (the other port of the link) and
+	 * the named words between the MAC ports of the link and their SERDES
+	 */
+	if (np->bd && np->bd->sw_mac) {
+		u32 b = l->mac0 + 6 * l->mac_step;
+
+		FNP6X_DIAG(m, np, "mac6: pq frames in %#x out %#x, bufs in %#x out %#x, bctrl %#x ptrs %#x limits %#x",
+			   fnp6x_rd(np, b + NP6X_PQ_IN_FRAMES),
+			   fnp6x_rd(np, b + NP6X_PQ_OUT_FRAMES), fnp6x_rd(np, b + NP6X_PQ_IN_BUFS),
+			   fnp6x_rd(np, b + NP6X_PQ_OUT_BUFS), fnp6x_rd(np, b + NP6X_PQ_BUF_CTRL),
+			   fnp6x_rd(np, b + NP6X_PQ_PTRS), fnp6x_rd(np, b + NP6X_PQ_LIMITS));
+		FNP6X_DIAG(m, np, "mac6: rx_ctrl %#x tx_ctrl %#x rx_max_len %#x rx_tag %#x qctlx %#x dbg %#x %#x %#x",
+			   fnp6x_rd(np, b + NP6X_MAC_RX_CTRL),
+			   fnp6x_rd(np, b + NP6X_MAC_TX_CTRL), fnp6x_rd(np, b + NP6X_MAC_RX_MAX_LEN),
+			   fnp6x_rd(np, b + NP6X_MAC_RX_TAG), fnp6x_rd(np, b + NP6X_PQ_QCTLX),
+			   fnp6x_rd(np, b + NP6X_PQ_DBG0),
+			   fnp6x_rd(np, b + NP6X_PQ_DBG0 + 8), fnp6x_rd(np, b + NP6X_PQ_DBG0 + 16));
+		for (i = 0; i < NP6X_XDIAG_USXS_NL; i++) {
+			u32 u = NP6X_XDIAG_USXS(i);
+
+			FNP6X_DIAG(m, np, "usxs%u: port_ctrl %#x port_sts %#x com_ctrl %#x com_sts %#x an_ctrl %#x an_sts %#x",
+				   i, fnp6x_rd(np, u), fnp6x_rd(np, u + 0x08), fnp6x_rd(np, u + 0x30),
+				   fnp6x_rd(np, u + 0x38), fnp6x_rd(np, u + 0x40),
+				   fnp6x_rd(np, u + 0x48));
+		}
+		for (i = 0; i < 4; i++)
+			FNP6X_DIAG(m, np, "sds%u: eth_ctrl %#x eth_sts %#x pwr_sts %#x lt_sts %#x cmn_sts %#x, qgpcs%u errcnt %#x",
+				   i, fnp6x_rd(np, 0x16a00 + 0x80 * i),
+				   fnp6x_rd(np, 0x16a08 + 0x80 * i), fnp6x_rd(np, 0x16a18 + 0x80 * i),
+				   fnp6x_rd(np, 0x16a28 + 0x80 * i), fnp6x_rd(np, 0x16a48 + 0x80 * i),
+				   i, fnp6x_rd(np, NP6X_XDIAG_QGPCS_ERR(i)));
+		/* port queue of the internal link and its debug words (counters: by difference) */
+		FNP6X_DIAG(m, np, "xg: pq frames in %#x out %#x, bufs in %#x out %#x, bctrl %#x bctrlx %#x pctrl %#x que_ctrl %#x",
+			   fnp6x_rd(np, 0x16f80), fnp6x_rd(np, 0x16f88), fnp6x_rd(np, 0x16f90),
+			   fnp6x_rd(np, 0x16f98), fnp6x_rd(np, 0x16fa0), fnp6x_rd(np, 0x16fa8),
+			   fnp6x_rd(np, 0x16fb0), fnp6x_rd(np, 0x16fb8));
+		FNP6X_DIAG(m, np, "xg: vlan %#x qctlx %#x pbuf %#x pbac %#x misc %#x pbufmux %#x waitl %#x waith %#x",
+			   fnp6x_rd(np, 0x16fc0), fnp6x_rd(np, 0x16fc8), fnp6x_rd(np, 0x16fd0),
+			   fnp6x_rd(np, 0x16fd8), fnp6x_rd(np, 0x16fe0), fnp6x_rd(np, 0x16fe8),
+			   fnp6x_rd(np, 0x16ff0), fnp6x_rd(np, 0x16ff8));
+		/* ingress drops of the switch block of the NP (counters: by difference) */
+		FNP6X_DIAG(m, np, "iswa: mgm_sta %#x igr_dir_drop %#x uplink_err_to_cpu %#x uplink_err_drop %#x, port mask 0x1548 %#x",
+			   fnp6x_rd(np, 0x47e0), fnp6x_rd(np, 0x47e8), fnp6x_rd(np, 0x47f0),
+			   fnp6x_rd(np, 0x47f8), fnp6x_rd(np, 0x1548));
+	}
+#endif
 	for (i = 0; i < ARRAY_SIZE(dpcs); i++) {
 		u32 b = l->pcs0 + dpcs[i] * l->pcs_step;
 
@@ -9515,6 +10966,10 @@ static int fnp6x_sse_post(struct fnp6x *np, const u8 *msg, unsigned int len)
 	memcpy(np->cmd_buf + i * NP6X_SSE_CMD_SLOT, msg, len);
 	r->skb[i] = NULL;
 	r->blen[i] = 0;		/* coherent buffer: nothing to unmap */
+	if (i < NP6X_TXQ_SIZE) {
+		__set_bit(i, np->tx_cmd_map);
+		WRITE_ONCE(np->tx_cmd_seq, np->tx_cmd_seq + 1);
+	}
 	fnp6x_sse_txd(d, lower_32_bits(np->cmd_dma + i * NP6X_SSE_CMD_SLOT), np->addr_hi, len);
 	r->desc[4 * i] = cpu_to_le32(d[0]);
 	r->desc[4 * i + 1] = cpu_to_le32(d[1]);
@@ -14040,6 +15495,7 @@ static int fnp6x_get_module_eeprom_by_page(struct net_device *ndev,
 
 static const struct ethtool_ops fnp6x_ethtool_ops = {
 	.get_link		= ethtool_op_get_link,
+	.nway_reset		= fnp6x_nway_reset,
 	.get_link_ksettings	= fnp6x_get_link_ksettings,
 	.get_strings		= fnp_get_strings,
 	.get_sset_count		= fnp_get_sset_count,
@@ -14133,6 +15589,27 @@ static int fnp6x_phy_wan_init(struct fnp6x *np, struct fnp6x_port *p)
 	return ret;
 }
 
+/*
+ * A port on the 10G link of a board with sw_mac (np->bd->xport): the words
+ * of fnp6x_xopen_off, otrunk_prt2lnk entries 0 and 1 and word 1 of the
+ * output entry of its LIF, read before (<when> 0) or after (1) its open,
+ * kept for debugfs "xaui". Reads, and the read commands of two tables.
+ */
+static void fnp6x_xopen_snap(struct fnp6x *np, struct fnp6x_port *p, unsigned int when)
+{
+	u32 *v = np->xopen[when], d[4];
+	unsigned int i;
+
+	if (!np->bd->sw_mac || !(np->bd->xport & BIT(p->idx)) || np->hw_fault)
+		return;
+	for (i = 0; i < NP6X_XOPEN_REGS; i++)
+		v[i] = fnp6x_rd(np, fnp6x_xopen_off(i));
+	for (i = 0; i < 2; i++)
+		v[NP6X_XOPEN_REGS + i] = fnp6x_tbl_op(np, NP6X_PRT2LNK, i, d, false) ? ~0u : d[0];
+	v[NP6X_XOPEN_REGS + 2] = fnp6x_tbl_op(np, np->l->tbl_lif_cfg, p->lif, d, false) ? ~0u : d[1];
+	np->xopen_have |= BIT(when);
+}
+
 static int fnp6x_open(struct net_device *ndev)
 {
 	struct fnp6x_port *p = netdev_priv(ndev);
@@ -14146,6 +15623,13 @@ static int fnp6x_open(struct net_device *ndev)
 	/* wan only: the QSGMII lanes of the lan ports stay as the boot loader set them */
 	if (pcs_init && np->bd->wan_sgmii && p->bp == &np->bd->ports[NP6X_WAN])
 		fnp6x_pcs_setup(np, port);
+	/* a port on an SGMII lane of its own (100F): verified set-up */
+	if (pcs_init && (np->bd->sgmii & BIT(p->idx)) && fnp6x_sgmii_setup(np, port))
+		return -EIO;
+	/* the 10G port: its lanes once the switch is up (xaui_defer), a new lock check */
+	if (fnp6x_xlink_open(np, p))
+		return -EIO;
+	fnp6x_xopen_snap(np, p, 0);	/* a 10G port: its words before the open */
 	if (mac_init && fnp6x_mac_setup(np, port))
 		return -EIO;
 	/* rx_max_len for the MTU of the port (jumbo=1; a refused value leaves it, MTU kept) */
@@ -14158,7 +15642,19 @@ static int fnp6x_open(struct net_device *ndev)
 	p->pq_out_acc = 0;
 	p->tx_posted = 0;
 	fnp6x_lif_tables(np, p);
+	/*
+	 * a 10G port: the port tag of its MAC ports should be the one of its
+	 * MAC port, (port + 1) << 4 (fnp6x_rx_tag()), not its LIF number
+	 */
+	if (np->bd->sw_mac && (np->bd->xport & BIT(p->idx)) && p->link &&
+	    (xaui_init & (NP6X_XAUI_INIT_RXTAG_ST | NP6X_XAUI_INIT_PRT2LNK)) &&
+	    (xaui_tag & NP6X_MAC_RX_PORT_TAG) !=
+	    (fnp6x_rx_tag(0, p->link - 1) & NP6X_MAC_RX_PORT_TAG))
+		netdev_warn(ndev, "MAC port %u, but the port tag of the MAC ports of the link is %#x (xaui_tag), not %#x\n",
+			    p->link - 1, (u32)(xaui_tag & NP6X_MAC_RX_PORT_TAG),
+			    (u32)(fnp6x_rx_tag(0, p->link - 1) & NP6X_MAC_RX_PORT_TAG));
 	fnp6x_trunk_oid_wr(np, p, READ_ONCE(ndev->mtu));	/* every port, wan included */
+	fnp6x_xopen_snap(np, p, 1);	/* and after its MAC and LIF set-up */
 	/*
 	 * The boot loader powers the PHYs down (BMCR 0x1940 on PHY 0 and 7).
 	 * Write a clean BMCR: autonegotiation enabled and
@@ -14174,6 +15670,8 @@ static int fnp6x_open(struct net_device *ndev)
 	if (phy_1680_up && p->phy >= 0 && np->bd->reset_80f && !wan_bmcr &&
 	    fnp6x_p1680_up(np, p) != 1)
 		wan_bmcr = true;
+	/* 100F dmz, mgmt: the SGMII side of the PHY, before the copper BMCR */
+	fnp6x_sg_check(np, p);
 	if (an_restart && p->phy >= 0 && !wan_bmcr)
 		fnp6x_mdio_write(np, p->bus, p->mdc_pin, p->phy, MII_BMCR,
 				 BMCR_ANENABLE | BMCR_ANRESTART);
@@ -14265,8 +15763,9 @@ static int fnp6x_set_mac_address(struct net_device *ndev, void *addr);
 
 /*
  * MTU of a port, ETH_MIN_MTU to max_mtu (fnp6x_max_mtu; bounds checked by
- * the core, which calls this only for a new MTU). The receive buffers are
- * left as they are (rx_buf); with jumbo=1 the receive frame length of the
+ * the core, which calls this only for a new MTU). The length of the next
+ * receive buffers follows the largest MTU (rx_buf_mtu, fnp6x_rx_big_update,
+ * before the MAC is opened); with jumbo=1 the receive frame length of the
  * MAC of a running port follows first (fnp6x_rxlen_set), a refusal keeps
  * the old MTU. The egress trunk config of the LIF holds the
  * IPv4 and IPv6 MTU the NP applies to what it sends on the port, the frames
@@ -14285,13 +15784,18 @@ static int fnp6x_change_mtu(struct net_device *ndev, int mtu)
 	const char *st = "left alone";
 	int ret;
 
+	/* buffers that hold the new frames first (rx_buf_mtu) */
+	fnp6x_rx_big_update(np, mtu);
 	/* receive frame length of the MAC first (jumbo=1, running port; else at open) */
 	if (netif_running(ndev)) {
 		ret = fnp6x_rxlen_set(np, p->link - 1, mtu);
-		if (ret)
+		if (ret) {
+			fnp6x_rx_big_update(np, 0);
 			return ret;
+		}
 	}
 	WRITE_ONCE(ndev->mtu, mtu);
+	fnp6x_rx_big_update(np, 0);
 	if (!np->hw_fault &&
 	    (wan ? READ_ONCE(np->running) : netif_running(ndev) && p->trunk_mtu)) {
 		ret = fnp6x_trunk_mtu_wr(np, p, mtu);
@@ -14686,6 +16190,52 @@ static int fnp6x_ips_skb_enc(const struct sk_buff *skb, unsigned int off)
 	return ip ? fnp6x_ips_enc_of(ip, 20) : 0;
 }
 
+/*
+ * Is the IPv4 header at <off> of <skb> the ESP in UDP of a software SA of
+ * <net>? -1 not shaped so (fnp6x_ips_natt_of), 0 shaped but not proven, 1
+ * proven (fnp6x_ips_natt_sw). The proof is the SAD, not the header: the SA
+ * of that SPI and destination (xfrm_state_lookup, RCU, any context) has to
+ * be a valid outbound software SA sending ESP in UDP with the addresses
+ * and the ports of the frame (the outer header and the UDP header
+ * esp_output_udp_encap writes from x->props, x->id and x->encap). A clear
+ * UDP flow to port 4500 names no such SA.
+ */
+static int fnp6x_ips_skb_natt(struct net *net, const struct sk_buff *skb, unsigned int off)
+{
+	struct fnp6x_ips_natt_sa s = { };
+	const struct xfrm_encap_tmpl *e;
+	u8 buf[NP6X_IPS_NATT_LEN];
+	struct fnp6x_ips_natt n;
+	struct xfrm_state *x;
+	const u8 *ip;
+	int ok;
+
+	if (skb->len < off + sizeof(buf))
+		return -1;
+	ip = skb_header_pointer(skb, off, sizeof(buf), buf);
+	if (!ip || fnp6x_ips_natt_of(ip, sizeof(buf), &n))
+		return -1;
+	x = xfrm_state_lookup(net, skb->mark, (const xfrm_address_t *)&n.dip,
+			      (__force __be32)n.spi, IPPROTO_ESP, AF_INET);
+	if (!x)
+		return 0;
+	e = x->encap;
+	s.valid = READ_ONCE(x->km.state) == XFRM_STATE_VALID;
+	s.sw = x->xso.type == XFRM_DEV_OFFLOAD_UNSPECIFIED && !READ_ONCE(x->xso.dev);
+	s.out = x->dir != XFRM_SA_DIR_IN;
+	s.inet = x->props.family == AF_INET;
+	s.udp = e && e->encap_type == UDP_ENCAP_ESPINUDP;
+	s.sip = (__force u32)x->props.saddr.a4;
+	s.dip = (__force u32)x->id.daddr.a4;
+	if (e) {
+		s.sport = (__force u16)READ_ONCE(e->encap_sport);
+		s.dport = (__force u16)READ_ONCE(e->encap_dport);
+	}
+	ok = fnp6x_ips_natt_sw(&n, &s);
+	xfrm_state_put(x);
+	return ok;
+}
+
 /* the flow of the IPv4 header at <off> of <skb>, 0 when it has one */
 static int fnp6x_ips_skb_fk(const struct sk_buff *skb, unsigned int off, struct fnp6x_ips_fk *k)
 {
@@ -14878,7 +16428,7 @@ static bool fnp6x_ips_tx(struct fnp6x *np, struct fnp6x_port *p, struct sk_buff 
 	struct fnp6x_ips_of *f;
 	unsigned int on, ofn;
 	bool xf, pass, fit, kick;
-	int fk, enc, act;
+	int fk, enc, act, natt;
 
 	if (p != np->port[NP6X_WAN] || skb->protocol != htons(ETH_P_IP))
 		return false;
@@ -14918,6 +16468,21 @@ static bool fnp6x_ips_tx(struct fnp6x *np, struct fnp6x_port *p, struct sk_buff 
 		spin_unlock(&np->ips_olock);
 		if (!xf)
 			return false;
+		/*
+		 * No flow. The ESP in UDP of a software SA passes on the proof
+		 * of the SAD, never on its ports; fnp6x_xdo_offload_ok refuses
+		 * whatever it proves, so no clear frame of an offloaded SA it
+		 * let through (its flow gone since) passes here.
+		 */
+		natt = k.proto == NP6X_IPS_UDP ? fnp6x_ips_skb_natt(dev_net(p->ndev), skb, ETH_HLEN) : -1;
+		switch (fnp6x_ips_tx_noflow(xf, natt)) {
+		case NP6X_IPS_NOF_NATT:
+			np->ips_tx_natt++;
+			return false;
+		case NP6X_IPS_NOF_PASS:
+			return false;
+		}
+		np->ips_tx_natt_no += natt == 0;
 		np->ips_tx_drop++;
 		fnp6x_ips_kl_tx(np, &k, NP6X_IPS_KLD_NOFLOW);
 		goto drop;
@@ -15563,6 +17128,12 @@ static int fnp6x_ips_state_ok(struct fnp6x *np, struct xfrm_state *x, struct fnp
 	unsigned int algos = READ_ONCE(ipsec_algos) & NP6X_IPS_ALGOS_ALL;
 	int sel;
 
+	/* UDP or TCP encapsulation: refused and counted first, whatever else the SA has */
+	if (x->encap) {
+		np->ips_ref_natt++;
+		NL_SET_ERR_MSG_MOD(extack, "UDP or TCP encapsulation (NAT-T) not offloaded: keep this SA in software");
+		return -EOPNOTSUPP;
+	}
 	if (x->xso.type != XFRM_DEV_OFFLOAD_PACKET) {
 		NL_SET_ERR_MSG_MOD(extack, "packet offload only");
 		return -EOPNOTSUPP;
@@ -16480,6 +18051,15 @@ static bool fnp6x_xdo_offload_ok(struct sk_buff *skb, struct xfrm_state *x)
 	if (fnp6x_ips_skb_fk(skb, skb_network_offset(skb), &k) ||
 	    !fnp6x_ips_fk_proto_ok(&k, READ_ONCE(ipsec_out_proto))) {
 		np->ips_tx_bad++;
+		return false;
+	}
+	/*
+	 * the ESP in UDP of a software SA is never the clear of an offloaded
+	 * one: refused (dropped by the stack), so that the xmit guard, which
+	 * passes it without a flow, never passes a clear frame admitted here
+	 */
+	if (k.proto == NP6X_IPS_UDP && fnp6x_ips_skb_natt(xs_net(x), skb, skb_network_offset(skb)) > 0) {
+		np->ips_ok_natt++;
 		return false;
 	}
 	spin_lock_bh(&np->ips_olock);
@@ -17931,6 +19511,8 @@ static int fnp6x_ips_show(struct seq_file *m, void *v)
 	seq_printf(m, "tx post %llu drop %llu bad %llu veto %llu gso %llu enc %llu gref %llu txgso %llu\n",
 		   np->ips_tx_post, np->ips_tx_drop, np->ips_tx_bad, np->ips_ok_veto, np->ips_ok_gso,
 		   np->ips_tx_enc, np->ips_ok_gref, np->ips_tx_gso);
+	seq_printf(m, "natt tx %llu unproven %llu ok_refused %llu sa_refused %llu\n", np->ips_tx_natt,
+		   np->ips_tx_natt_no, np->ips_ok_natt, np->ips_ref_natt);
 	seq_printf(m, "param out_offload %d out_miss_test %d out_proto %u ob_w2 %u out_refused %llu tx_vif %llu tx_miss %llu\n",
 		   READ_ONCE(ipsec_out_offload), READ_ONCE(ipsec_out_miss_test),
 		   READ_ONCE(ipsec_out_proto), ipsec_ob_w2, np->ips_out_refused, np->ips_tx_vif,
@@ -17959,6 +19541,44 @@ static int fnp6x_ips_show(struct seq_file *m, void *v)
 		   np->ips_rx_sp, np->ips_rx_nosa, np->ips_rx_drop, NP6X_HTAG_LEN, np->ips_rx_last);
 	seq_printf(m, "rx nogro %llu act %llu %llu %llu %llu last_w0 %08x\n", np->ips_rx_nogro,
 		   np->ips_rx_act[0], np->ips_rx_act[1], np->ips_rx_act[2], np->ips_rx_act[3], np->ips_rx_w0);
+	seq_printf(m, "rx dec_shift param %u by cpu %llu %llu %llu %llu %llu %llu %llu %llu none %llu\n",
+		   READ_ONCE(rx_dec_spread), np->ips_rx_shift[0], np->ips_rx_shift[1], np->ips_rx_shift[2],
+		   np->ips_rx_shift[3], np->ips_rx_shift[4], np->ips_rx_shift[5], np->ips_rx_shift[6],
+		   np->ips_rx_shift[7], np->ips_rx_noalt);
+#if defined(CONFIG_XFRM) && defined(CONFIG_RPS)
+	{
+		struct fnp6x_pair_pc q = {};
+		unsigned int cpu, i, used = 0;
+
+		for_each_possible_cpu(cpu) {
+			const struct fnp6x_pair_pc *c = per_cpu_ptr(&fnp6x_pair_pc, cpu);
+
+			q.n_new += c->n_new;
+			q.n_refresh += c->n_refresh;
+			q.n_move += c->n_move;
+			q.n_busy += c->n_busy;
+			q.f_hit += c->f_hit;
+			q.f_miss += c->f_miss;
+			q.f_nokey += c->f_nokey;
+			q.p_keep += c->p_keep;
+			q.p_off2 += c->p_off2;
+			q.p_off1 += c->p_off1;
+			q.p_none += c->p_none;
+			q.d_set += c->d_set;
+			q.d_chg += c->d_chg;
+			q.g_mark += c->g_mark;
+		}
+		for (i = 0; i < NP6X_PAIR_SLOTS; i++)
+			used += fnp6x_pair_find(np->pair_tab, (u32)(READ_ONCE(np->pair_tab[i]) >> 32),
+						(u32)jiffies, NP6X_PAIR_STALE) >= 0;
+		seq_printf(m, "rx dec_pair note new %llu refresh %llu move %llu busy %llu find hit %llu miss %llu nokey %llu\n",
+			   q.n_new, q.n_refresh, q.n_move, q.n_busy, q.f_hit, q.f_miss, q.f_nokey);
+		seq_printf(m, "rx dec_pair pick keep %llu off2 %llu off1 %llu none %llu cpu set %llu changed %llu live %u of %u\n",
+			   q.p_keep, q.p_off2, q.p_off1, q.p_none, q.d_set, q.d_chg, used, NP6X_PAIR_SLOTS);
+		seq_printf(m, "rx dec_pair gate open %d marks %llu\n",
+			   fnp6x_pair_gate_open(READ_ONCE(np->pair_dec_seen), jiffies, NP6X_PAIR_STALE), q.g_mark);
+	}
+#endif
 	seq_printf(m, "stats ms %u read %llu err %llu\n", READ_ONCE(ipsec_stats_ms), np->ips_st_rd,
 		   np->ips_st_err);
 	seq_printf(m, "lft soft %llu hard %llu wrap %llu replay_refused %llu entry_kept %llu\n",
@@ -19413,6 +21033,59 @@ static struct net_device *fnp6x_swdev_ext_dev(struct fnp6x *np, unsigned int lif
 	return np->port[j]->ndev;
 }
 
+/* bit b: the trunk of slot b a member of the VS, under swdev_ext_trunk (0: off); swdev_lock held */
+static u32 fnp6x_swdev_tr_mask(struct fnp6x *np)
+{
+	unsigned int b;
+	u32 m = 0;
+
+	if (!READ_ONCE(swdev_ext_trunk))
+		return 0;
+	for (b = 0; b < fnp6x_lag_n && b < NP6X_LAG_N_ARR && b < 32; b++)
+		if (np->swtr[b].in && np->swtr[b].dev)
+			m |= BIT(b);
+	return m;
+}
+
+/*
+ * The bridge port a told entry toward <lif> is told on (rtnl held): the
+ * netdev of a member LIF, or the bond of the trunk LIF of a slot whose
+ * trunk is in the VS, found among the lower devices of the bridge of the VS
+ * (the bond pointer is only compared: a bond gone, or out of that bridge,
+ * is not found, and the bridge dropped its entries as the port left).
+ * Whatever swdev_ext_trunk is: an entry told before it was cleared still
+ * gets its DEL. NULL: none.
+ */
+static struct net_device *fnp6x_swdev_ext_bport(struct fnp6x *np, unsigned int lif)
+{
+	struct net_device *br = np->swdev_br, *ld;
+	const struct net_device *bd;
+	struct list_head *it;
+	int b = fnp6x_lag_lif_bi(lif);
+
+	ASSERT_RTNL();
+	if (b < 0)
+		return fnp6x_swdev_ext_dev(np, lif);
+	bd = b < NP6X_LAG_N_ARR && np->swtr[b].in ? np->swtr[b].dev : NULL;
+	if (!bd || !br)
+		return NULL;
+	netdev_for_each_lower_dev(br, ld, it)
+		if (ld == bd)
+			return ld;
+	return NULL;
+}
+
+/* a told entry toward <lif> (swdev_lock held) */
+static bool fnp6x_swdev_ext_holds(const struct fnp6x *np, unsigned int lif)
+{
+	unsigned int i;
+
+	for (i = 0; np->ext_snap && i < np->ext_n; i++)
+		if (np->ext_snap[i].lif == lif)
+			return true;
+	return false;
+}
+
 /* a static entry of the driver (bridge-MAC entry, bridge fdb add) for <mac> toward <lif>: never told */
 static bool fnp6x_swdev_ext_static(struct fnp6x *np, const u8 *mac, unsigned int lif)
 {
@@ -19550,7 +21223,7 @@ static unsigned int fnp6x_swdev_ext_drop(struct fnp6x *np, unsigned int lif, con
 		if (fnp6x_swdev_ext_dev(np, t->lif))
 			fnp6x_face_forget(np, t->mac, t->lif - NP6X_EXT_PLIF0);
 		if (tell && br) {
-			struct net_device *dev = fnp6x_swdev_ext_dev(np, t->lif);
+			struct net_device *dev = fnp6x_swdev_ext_bport(np, t->lif);
 			int r;
 
 			if (dev && netdev_master_upper_dev_get(dev) == br) {
@@ -19561,6 +21234,8 @@ static unsigned int fnp6x_swdev_ext_drop(struct fnp6x *np, unsigned int lif, con
 				}
 			}
 		}
+		if (fnp6x_lag_lif_bi(t->lif) >= 0)
+			np->ext_tr_del++;
 		n++;
 	}
 	np->ext_n = w;
@@ -19611,7 +21286,7 @@ static unsigned int fnp6x_swdev_ext_scan(struct fnp6x *np)
 {
 	unsigned int mode = READ_ONCE(swdev_ext_lookup), nvs = max(np->vl_nvs, 1u);
 	unsigned int i, lim, nc = 0, full, defer, n;
-	u32 lrn, age, in = fnp6x_swdev_in_mask(np);
+	u32 lrn, age, in = fnp6x_swdev_in_mask(np), tin = fnp6x_swdev_tr_mask(np);
 	bool whole, dels = true;
 	int r = 0;
 
@@ -19643,7 +21318,9 @@ static unsigned int fnp6x_swdev_ext_scan(struct fnp6x *np)
 			if (r)
 				break;
 			fnp6x_ivs_raw_dec(k, dato, &e);
-			if (fnp6x_ext_cand(&e, nvs, in) < 0 || fnp6x_swdev_ext_static(np, e.mac, e.lif))
+			if ((fnp6x_ext_cand(&e, nvs, in) < 0 &&
+			     fnp6x_ext_cand_tr(&e, nvs, tin, NP6X_LAG_LIF0, fnp6x_lag_n) < 0) ||
+			    fnp6x_swdev_ext_static(np, e.mac, e.lif))
 				continue;
 			r = fnp6x_swdev_ext_ok(np, k, e.lif, mode);
 			if (r < 0)
@@ -19669,8 +21346,8 @@ static unsigned int fnp6x_swdev_ext_scan(struct fnp6x *np)
 		for (i = 0; i < np->ext_n; i++) {
 			const struct fnp6x_ext_ent *t = &np->ext_snap[i];
 
-			if (!(in & BIT(t->lif - NP6X_EXT_PLIF0)))
-				continue;	/* its port left the VS */
+			if (!fnp6x_ext_lif_in(t->lif, in, tin, NP6X_LAG_LIF0, fnp6x_lag_n))
+				continue;	/* its port (or trunk) left the VS */
 			r = mode == NP6X_EXT_LOOKUP_OFF ? 1 : fnp6x_swdev_ext_ok(np, t->k, t->lif, mode);
 			if (r < 0)
 				break;
@@ -19697,7 +21374,48 @@ static unsigned int fnp6x_swdev_ext_scan(struct fnp6x *np)
 	return n;
 }
 
-/* <mac> at <vid> added by the user to a bridge, or a user entry lost: never told over */
+static bool fnp6x_ext_pin_br(struct fnp6x *np, const struct net_device *br);
+
+/* lost user entries of the bridges holding a port of the NP (swdev_q_lock held) */
+static u64 fnp6x_ext_lost_held(struct fnp6x *np)
+{
+	unsigned int i;
+	u64 n = 0;
+
+	rcu_read_lock();
+	for (i = 0; i < NP6X_EXT_LOST_BR; i++)
+		if (np->ext_lost[i].n && fnp6x_ext_pin_br(np, np->ext_lost[i].br))
+			n += np->ext_lost[i].n;
+	rcu_read_unlock();
+	return n;
+}
+
+static struct fnp6x *fnp6x_lag_np;	/* declared before fnp6x_ext_lost_hc too */
+
+/*
+ * fnp6x_ext_lost_held, kept until it may change (swdev_q_lock held, rtnl
+ * held by the caller): a lost entry added, a bridge forgotten, a rescan
+ * installed (ext_lost written), any device that moves into or out of an
+ * upper or goes (fnp6x_ext_pin_moved, from the netdev notifier, under
+ * rtnl). Taken whole while fnp6x_lag_np is not set: no move is seen then.
+ */
+static u64 fnp6x_ext_lost_hc(struct fnp6x *np)
+{
+	if (READ_ONCE(fnp6x_lag_np) != np) {
+		np->ext_lost_hv = false;
+		return fnp6x_ext_lost_held(np);
+	}
+	if (!np->ext_lost_hv) {
+		np->ext_lost_hc = fnp6x_ext_lost_held(np);
+		np->ext_lost_hv = true;
+	}
+	return np->ext_lost_hc;
+}
+
+/*
+ * <mac> at <vid> added by the user to a bridge, a user entry lost in a
+ * bridge of the NP, or a stale table (not rebuilt yet): never told over
+ */
 static bool fnp6x_ext_pinned(struct fnp6x *np, const u8 *mac, u16 vid)
 {
 	unsigned long flags;
@@ -19705,7 +21423,7 @@ static bool fnp6x_ext_pinned(struct fnp6x *np, const u8 *mac, u16 vid)
 	unsigned int i;
 
 	spin_lock_irqsave(&np->swdev_q_lock, flags);
-	hit = np->ext_pin_lost;
+	hit = np->ext_pin_stale || fnp6x_ext_lost_hc(np);
 	for (i = 0; !hit && i < np->ext_pin_n; i++)
 		hit = np->ext_pin[i].vid == vid && ether_addr_equal(np->ext_pin[i].mac, mac);
 	spin_unlock_irqrestore(&np->swdev_q_lock, flags);
@@ -19716,40 +21434,92 @@ static bool fnp6x_ext_pinned(struct fnp6x *np, const u8 *mac, u16 vid)
 struct fnp6x_ext_pin_scan {
 	struct fnp6x_ext_pin pin[NP6X_EXT_PIN_MAX];
 	unsigned int n;
-	u64 lost;
+	struct fnp6x_ext_lost lost[NP6X_EXT_LOST_BR];
+	const struct net_device *br;	/* the bridge being replayed */
+	u64 drop;			/* lost entries with no slot left */
 };
 
 /*
  * One entry of a bridge replayed (RCU, atomic): counted as fnp6x_ext_pin_event
  * counts it live, on a port of the driver or on the bridge itself (the
- * bridge holds a port of the NP: only such bridges are replayed).
+ * bridge holds a port of the NP: only such bridges are replayed), keyed by
+ * that bridge; past NP6X_EXT_PIN_MAX, lost in the slot of the bridge.
  */
 static int fnp6x_ext_pin_scan_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct switchdev_notifier_fdb_info *fdb = ptr;
 	struct net_device *dev = switchdev_notifier_info_to_dev(ptr);
 	struct fnp6x_ext_pin_scan *sc = (struct fnp6x_ext_pin_scan *)fdb->info.ctx;
+	struct fnp6x_ext_lost *s = NULL;
 	unsigned int i;
 
-	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE || !fdb->added_by_user || !dev || !sc)
+	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE || !fdb->added_by_user || !dev || !sc || !sc->br)
 		return NOTIFY_DONE;
 	if (dev->netdev_ops != &fnp6x_netdev_ops && !netif_is_bridge_master(dev))
 		return NOTIFY_DONE;
 	for (i = 0; i < sc->n; i++)
-		if (sc->pin[i].vid == fdb->vid && ether_addr_equal(sc->pin[i].mac, fdb->addr))
+		if (sc->pin[i].br == sc->br && sc->pin[i].vid == fdb->vid &&
+		    ether_addr_equal(sc->pin[i].mac, fdb->addr))
 			return NOTIFY_DONE;
 	if (sc->n < NP6X_EXT_PIN_MAX) {
 		ether_addr_copy(sc->pin[sc->n].mac, fdb->addr);
-		sc->pin[sc->n++].vid = fdb->vid;
-	} else {
-		sc->lost++;
+		sc->pin[sc->n].vid = fdb->vid;
+		sc->pin[sc->n++].br = sc->br;
+		return NOTIFY_DONE;
 	}
+	for (i = 0; i < NP6X_EXT_LOST_BR; i++) {
+		if (sc->lost[i].br == sc->br) {
+			s = &sc->lost[i];
+			break;
+		}
+		if (!s && !sc->lost[i].br)
+			s = &sc->lost[i];
+	}
+	if (!s) {
+		sc->drop++;
+		return NOTIFY_DONE;
+	}
+	s->br = sc->br;
+	s->n++;
 	return NOTIFY_DONE;
 }
 
 static struct notifier_block fnp6x_ext_pin_snb = {
 	.notifier_call = fnp6x_ext_pin_scan_event,
 };
+
+/*
+ * The lost counts of a rescan installed (swdev_q_lock held, under RCU):
+ * those of the bridges replayed, then those of the bridges holding no port
+ * of the NP kept as they were while a slot is free (their entries pin
+ * nothing until a port joins, which marks the table stale again), else
+ * dropped (ext_lost_drop). A bridge that held a port and holds none now is
+ * not kept: it was replayed or it moved, and a move marks the table stale.
+ */
+static void fnp6x_ext_lost_install(struct fnp6x *np, struct fnp6x_ext_pin_scan *sc)
+{
+	unsigned int i, j, k;
+
+	for (i = 0; i < NP6X_EXT_LOST_BR; i++) {
+		const struct fnp6x_ext_lost *o = &np->ext_lost[i];
+
+		if (!o->br || fnp6x_ext_pin_br(np, o->br))
+			continue;
+		for (j = 0; j < NP6X_EXT_LOST_BR && sc->lost[j].br != o->br; j++)
+			;
+		if (j < NP6X_EXT_LOST_BR)
+			continue;	/* replayed: its new count holds */
+		for (k = 0; k < NP6X_EXT_LOST_BR && sc->lost[k].br; k++)
+			;
+		if (k < NP6X_EXT_LOST_BR)
+			sc->lost[k] = *o;
+		else
+			np->ext_lost_drop += o->n;
+	}
+	memcpy(np->ext_lost, sc->lost, sizeof(np->ext_lost));
+	np->ext_lost_drop += sc->drop;
+	np->ext_lost_hv = false;	/* ext_lost rewritten */
+}
 
 /*
  * Under rtnl (the user entries change under it), before swdev_lock (the
@@ -19798,6 +21568,7 @@ static void fnp6x_ext_pin_rescan(struct fnp6x *np)
 		if (k < nd)
 			continue;
 		done[nd++] = br;
+		sc->br = br;
 		err = switchdev_bridge_port_replay(bp, q->ndev, sc, &fnp6x_ext_pin_snb, NULL, NULL);
 	}
 	spin_lock_irqsave(&np->swdev_q_lock, flags);
@@ -19806,7 +21577,9 @@ static void fnp6x_ext_pin_rescan(struct fnp6x *np)
 	} else {
 		memcpy(np->ext_pin, sc->pin, sc->n * sizeof(sc->pin[0]));
 		np->ext_pin_n = sc->n;
-		np->ext_pin_lost = sc->lost;
+		rcu_read_lock();
+		fnp6x_ext_lost_install(np, sc);
+		rcu_read_unlock();
 		np->ext_pin_stale = false;
 		np->ext_pin_scans++;
 	}
@@ -19848,7 +21621,7 @@ static void fnp6x_swdev_ext_apply(struct fnp6x *np, unsigned int gen)
 		if (ev->add || ev->slot >= np->ext_n)
 			continue;
 		t = &np->ext_snap[ev->slot];
-		dev = fnp6x_swdev_ext_dev(np, t->lif);
+		dev = fnp6x_swdev_ext_bport(np, t->lif);
 		/*
 		 * the face map is not cleared here: this DEL only means the NP aged
 		 * the entry, the map is rewritten on reception on the port and by
@@ -19863,6 +21636,8 @@ static void fnp6x_swdev_ext_apply(struct fnp6x *np, unsigned int gen)
 				np->ext_last = r;
 			}
 		}
+		if (fnp6x_lag_lif_bi(t->lif) >= 0)
+			np->ext_tr_del++;
 		t->lif = 0;	/* dropped below */
 		np->ext_del++;
 	}
@@ -19882,6 +21657,10 @@ static void fnp6x_swdev_ext_apply(struct fnp6x *np, unsigned int gen)
 		dev = fnp6x_swdev_ext_dev(np, ev->e.lif);
 		if (dev && fnp6x_face_map_on(np))
 			fnp6x_face_learn(np, ev->e.mac, ev->e.lif - NP6X_EXT_PLIF0);
+		/* a trunk LIF (swdev_ext_trunk): its bond, no face entry */
+		if (!dev && READ_ONCE(swdev_ext_trunk) && fnp6x_lag_lif_bi(ev->e.lif) >= 0) {
+			dev = fnp6x_swdev_ext_bport(np, ev->e.lif);
+		}
 		if (!dev || netdev_master_upper_dev_get(dev) != br) {
 			np->ext_notbr++;
 			continue;
@@ -19909,6 +21688,8 @@ static void fnp6x_swdev_ext_apply(struct fnp6x *np, unsigned int gen)
 		}
 		np->ext_snap[np->ext_n++] = ev->e;
 		np->ext_add++;
+		if (fnp6x_lag_lif_bi(ev->e.lif) >= 0)
+			np->ext_tr_add++;
 		if (held)
 			np->ext_conv++;
 	}
@@ -22110,10 +23891,10 @@ static int fnp6x_swdev_attr_pre(struct net_device *dev, const void *ctx,
 				struct netlink_ext_ack *extack);
 
 /*
- * <br> holds a port of the NP, directly or through a bond: only such a
- * bridge can hold an entry the VS tells over (fnp6x_swdev_ext_apply). Read
- * under RCU (the switchdev notifier chain), whether the port is in the VS
- * yet or not: an entry pinned before the VS forms is kept.
+ * <br> holds a port of the NP, directly or through a bond (or is a port of
+ * the NP): only such a bridge can hold an entry the VS tells over
+ * (fnp6x_swdev_ext_apply). Under RCU, whether the port is in the VS yet or
+ * not: an entry pinned before the VS forms is kept.
  */
 static bool fnp6x_ext_pin_br(struct fnp6x *np, const struct net_device *br)
 {
@@ -22125,6 +23906,8 @@ static bool fnp6x_ext_pin_br(struct fnp6x *np, const struct net_device *br)
 
 		if (!q || !q->ndev)
 			continue;
+		if (q->ndev == br)
+			return true;
 		m = netdev_master_upper_dev_get_rcu(q->ndev);
 		if (m && !netif_is_bridge_master(m))
 			m = netdev_master_upper_dev_get_rcu(m);	/* a bond of the NP */
@@ -22134,8 +23917,139 @@ static bool fnp6x_ext_pin_br(struct fnp6x *np, const struct net_device *br)
 	return false;
 }
 
-/* a device moved into or out of an upper (rtnl): the bridges holding a port of the NP may differ */
-static void fnp6x_ext_pin_kick(void)
+/*
+ * The lost entries of <br> (swdev_q_lock held, under RCU): its slot, else a
+ * free one, else for a bridge holding a port of the NP (<held>) that of a
+ * bridge holding none, its count dropped. NULL: none, the entry added is
+ * not counted (ext_lost_drop).
+ */
+static struct fnp6x_ext_lost *fnp6x_ext_lost_slot(struct fnp6x *np, const struct net_device *br,
+						  bool held)
+{
+	struct fnp6x_ext_lost *s, *free = NULL, *far = NULL;
+	unsigned int i;
+
+	for (i = 0; i < NP6X_EXT_LOST_BR; i++) {
+		s = &np->ext_lost[i];
+		if (s->br == br)
+			return s;
+		if (!s->br) {
+			if (!free)
+				free = s;
+		} else if (held && !far && !fnp6x_ext_pin_br(np, s->br)) {
+			far = s;
+		}
+	}
+	if (!free && far) {
+		np->ext_lost_drop += far->n;
+		far->n = 0;
+		free = far;
+	}
+	if (!free) {
+		np->ext_lost_drop++;
+		return NULL;
+	}
+	free->br = br;
+	return free;
+}
+
+/*
+ * A user entry added or removed: on a port of the driver (its bridge), or
+ * on a bridge (local entries are notified on the bridge device, whatever
+ * their port). Pinned while it fits, if its bridge holds a port of the NP;
+ * else counted lost in its bridge. A delete never lowers a lost count: the
+ * entry may be a lost one, one never counted (added before the probe, or a
+ * second delete of a key added twice) or one held in the table (a lost one
+ * may fit now), and the same key may be pinned for another reason. Not
+ * decidable here: every delete marks the table stale, and every MAC stays
+ * pinned until a rescan of the bridges (fnp6x_ext_pin_rescan). Atomic
+ * context (RCU); bridges dropped before the end of the probe (none then,
+ * the first pass rescans).
+ */
+static void fnp6x_ext_pin_event(struct net_device *dev,
+				const struct switchdev_notifier_fdb_info *fdb, bool add)
+{
+	struct fnp6x_ext_lost *s;
+	struct net_device *br;
+	struct fnp6x *np;
+	unsigned long flags;
+	unsigned int i;
+	bool held;
+
+	if (dev->netdev_ops == &fnp6x_netdev_ops) {
+		np = ((struct fnp6x_port *)netdev_priv(dev))->np;
+		br = netdev_master_upper_dev_get_rcu(dev) ?: dev;
+		held = true;
+	} else if (netif_is_bridge_master(dev)) {
+		np = READ_ONCE(fnp6x_lag_np);
+		if (!np)
+			return;
+		br = dev;
+		held = fnp6x_ext_pin_br(np, br);
+	} else {
+		return;
+	}
+	spin_lock_irqsave(&np->swdev_q_lock, flags);
+	for (i = 0; i < np->ext_pin_n; i++)
+		if (np->ext_pin[i].br == br && np->ext_pin[i].vid == fdb->vid &&
+		    ether_addr_equal(np->ext_pin[i].mac, fdb->addr))
+			break;
+	if (i < np->ext_pin_n) {
+		if (!add)
+			np->ext_pin[i] = np->ext_pin[--np->ext_pin_n];
+	} else if (add && held && i < NP6X_EXT_PIN_MAX) {
+		ether_addr_copy(np->ext_pin[i].mac, fdb->addr);
+		np->ext_pin[i].vid = fdb->vid;
+		np->ext_pin[i].br = br;
+		np->ext_pin_n++;
+	} else if (add) {
+		s = fnp6x_ext_lost_slot(np, br, held);
+		if (s)
+			s->n++;
+		np->ext_lost_hv = false;	/* ext_lost may have changed */
+	}
+	if (!add)
+		np->ext_pin_stale = true;	/* any delete: rebuilt from the bridges */
+	np->ext_pin_gen++;
+	spin_unlock_irqrestore(&np->swdev_q_lock, flags);
+}
+
+/* <br> unregistered (its entries deleted before): anything of it left forgotten, counted (ext_lost_purge) */
+static void fnp6x_ext_pin_forget(const struct net_device *br)
+{
+	struct fnp6x *np = READ_ONCE(fnp6x_lag_np);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!np)
+		return;
+	spin_lock_irqsave(&np->swdev_q_lock, flags);
+	for (i = 0; i < np->ext_pin_n; ) {
+		if (np->ext_pin[i].br == br) {
+			np->ext_pin[i] = np->ext_pin[--np->ext_pin_n];
+			np->ext_lost_purge++;
+		} else {
+			i++;
+		}
+	}
+	for (i = 0; i < NP6X_EXT_LOST_BR; i++) {
+		if (np->ext_lost[i].br == br) {
+			np->ext_lost_purge += np->ext_lost[i].n;
+			np->ext_lost[i].n = 0;
+			np->ext_lost[i].br = NULL;
+		}
+	}
+	np->ext_lost_hv = false;	/* bridge gone */
+	np->ext_pin_gen++;
+	spin_unlock_irqrestore(&np->swdev_q_lock, flags);
+}
+
+/*
+ * A device moved into or out of an upper (<upper>), or went (rtnl held):
+ * the bridges holding a port of the NP taken again, and on a move the
+ * table marked stale (the bridges holding a port of the NP may differ).
+ */
+static void fnp6x_ext_pin_moved(bool upper)
 {
 	struct fnp6x *np = READ_ONCE(fnp6x_lag_np);
 	unsigned long flags;
@@ -22143,64 +24057,11 @@ static void fnp6x_ext_pin_kick(void)
 	if (!np)
 		return;
 	spin_lock_irqsave(&np->swdev_q_lock, flags);
-	np->ext_pin_stale = true;
-	np->ext_pin_gen++;
-	spin_unlock_irqrestore(&np->swdev_q_lock, flags);
-}
-
-/*
- * A user entry added or removed: on a port of the driver, or on a bridge
- * holding a port of the NP (local entries are notified on the bridge
- * device, whatever their port); the entries of any other bridge are not
- * counted, they never fill the table. Past NP6X_EXT_PIN_MAX, an entry is
- * lost (every MAC pinned, fnp6x_ext_pinned); a delete never lowers the
- * loss, only a rescan of the bridges ends it (fnp6x_ext_pin_rescan).
- * Atomic context; dropped before the end of the probe (no bridge then,
- * the first pass rescans).
- */
-static void fnp6x_ext_pin_event(struct net_device *dev,
-				const struct switchdev_notifier_fdb_info *fdb, bool add)
-{
-	struct fnp6x *np;
-	unsigned long flags;
-	unsigned int i;
-
-	if (dev->netdev_ops == &fnp6x_netdev_ops) {
-		np = ((struct fnp6x_port *)netdev_priv(dev))->np;
-	} else if (netif_is_bridge_master(dev)) {
-		np = READ_ONCE(fnp6x_lag_np);
-		if (np && !fnp6x_ext_pin_br(np, dev))
-			return;
-	} else {
-		return;
-	}
-	if (!np)
-		return;
-	spin_lock_irqsave(&np->swdev_q_lock, flags);
-	for (i = 0; i < np->ext_pin_n; i++)
-		if (np->ext_pin[i].vid == fdb->vid && ether_addr_equal(np->ext_pin[i].mac, fdb->addr))
-			break;
-	if (add && i == np->ext_pin_n) {
-		if (i < NP6X_EXT_PIN_MAX) {
-			ether_addr_copy(np->ext_pin[i].mac, fdb->addr);
-			np->ext_pin[i].vid = fdb->vid;
-			np->ext_pin_n++;
-		} else {
-			np->ext_pin_lost++;
-		}
-	} else if (!add && i < np->ext_pin_n) {
-		np->ext_pin[i] = np->ext_pin[--np->ext_pin_n];
-	}
-	/*
-	 * A delete while entries are lost: the entry may be a lost one, one
-	 * never counted (added before its bridge held a port of the NP, or a
-	 * second delete of a key added twice) or one held in the table (a lost
-	 * one may fit now). Not decidable here: the loss holds (every MAC
-	 * pinned) until a rescan of the bridges (fnp6x_ext_pin_rescan).
-	 */
-	if (!add && np->ext_pin_lost)
+	np->ext_lost_hv = false;	/* device moved */
+	if (upper) {
 		np->ext_pin_stale = true;
-	np->ext_pin_gen++;
+		np->ext_pin_gen++;
+	}
 	spin_unlock_irqrestore(&np->swdev_q_lock, flags);
 }
 
@@ -22369,6 +24230,7 @@ static unsigned int fnp6x_swdev_on_br(struct fnp6x *np, const struct net_device 
  * entry read at the join put back at the leave. Under rtnl and swdev_lock.
  */
 static void fnp6x_lag_forget(struct fnp6x *np, struct fnp6x_lag *g);
+static void fnp6x_ft_forget_swtr(struct fnp6x *np, unsigned int bi);
 static bool fnp6x_lag_kick(void);
 
 /* the bridge above <b>, or NULL */
@@ -22618,6 +24480,10 @@ static int fnp6x_swtr_leave(struct fnp6x *np, unsigned int bi)
 
 	if (!t->in)
 		return 0;
+	/* swdev_ext_trunk: its told entries withdrawn first (rtnl held), its flows keyed by the VS */
+	if (fnp6x_swdev_ext_holds(np, NP6X_LAG_LIF(bi)))
+		fnp6x_swdev_ext_drop(np, NP6X_LAG_LIF(bi), NULL, true);
+	fnp6x_ft_forget_swtr(np, bi);
 	fnp6x_swtr_rx_give(np, bi, NULL);	/* swdev_tr_rx: before the entries */
 	fnp6x_swtr_mark(np, bi, false);	/* the bond stays offloaded to its bridge */
 	fnp6x_swtr_unlist(np, bi);
@@ -22740,6 +24606,7 @@ static int fnp6x_swtr_reform(struct fnp6x *np, unsigned int bi, bool vlan)
 	if (!t->in || t->vlan == vlan)
 		return 0;
 	t->reform++;
+	fnp6x_ft_forget_swtr(np, bi);	/* swdev_ext_trunk: the key of its flows follows the form */
 	if (vlan) {
 		t->vlan = true;
 		t->vtgt = READ_ONCE(swdev_lag_vlan) == 1;
@@ -23309,8 +25176,11 @@ static int fnp6x_swdev_event(struct notifier_block *nb, unsigned long event,
 	    (event == NETDEV_CHANGEADDR &&
 	     (netif_is_bridge_master(ndev) || ndev->netdev_ops == &fnp6x_netdev_ops)))
 		fnp6x_br1_kick();
-	if (event == NETDEV_CHANGEUPPER)
-		fnp6x_ext_pin_kick();
+	if (event == NETDEV_CHANGEUPPER || event == NETDEV_UNREGISTER)
+		fnp6x_ext_pin_moved(event == NETDEV_CHANGEUPPER);
+	if (event == NETDEV_UNREGISTER &&
+	    (netif_is_bridge_master(ndev) || ndev->netdev_ops == &fnp6x_netdev_ops))
+		fnp6x_ext_pin_forget(ndev);
 	if (event == NETDEV_CHANGEADDR && netif_is_bridge_master(ndev)) {
 		fnp6x_swdev_br_addr(ndev);
 		return NOTIFY_DONE;
@@ -23679,8 +25549,11 @@ static struct notifier_block fnp6x_swdev_bnb = {
 static int fnp6x_swdev_show(struct seq_file *m, void *v)
 {
 	struct fnp6x *np = dev_get_drvdata(m->private);
+	u64 pin_held, pin_all = 0, pin_drop, pin_purge;
+	unsigned int pin_n, pin_br = 0;
 	unsigned int bi, shown = 0;
 	unsigned int k, i, n = 0, nl = 0, ns = 0, lim;
+	unsigned long flags;
 	bool mgm;
 	u32 d[4];
 
@@ -23694,6 +25567,7 @@ static int fnp6x_swdev_show(struct seq_file *m, void *v)
 	seq_printf(m, "foreign keep %u taken %d relay %d face_port %llu face_miss %llu\n",
 		   READ_ONCE(swdev_foreign_keep), np->swdev_keep, READ_ONCE(np->swdev_relay),
 		   np->swdev_face_port, np->swdev_face_miss);
+	seq_printf(m, "face_map ways %u evict %llu\n", NP6X_FACE_WAYS, np->swdev_face_evict);
 	/* the last teardown flush */
 	seq_printf(m, "fdb del_form %u removed %u left live %u stale %u (next: swdev_del_form %u swdev_fdb_flush %u)\n",
 		   np->swdev_del_on, np->swdev_del_n, np->swdev_del_live, np->swdev_del_stale,
@@ -23714,12 +25588,23 @@ static int fnp6x_swdev_show(struct seq_file *m, void *v)
 		   np->sr_last, READ_ONCE(swdev_static_refresh_ms));
 	if (!READ_ONCE(swdev) && !np->swdev_up)
 		return 0;
+	/* user entries: pinned, lost in a bridge of the NP, lost elsewhere, bridges counted */
+	spin_lock_irqsave(&np->swdev_q_lock, flags);
+	pin_n = np->ext_pin_n;
+	pin_held = fnp6x_ext_lost_held(np);
+	for (i = 0; i < NP6X_EXT_LOST_BR; i++) {
+		pin_all += np->ext_lost[i].n;
+		pin_br += !!np->ext_lost[i].br;
+	}
+	pin_drop = np->ext_lost_drop;
+	pin_purge = np->ext_lost_purge;
+	spin_unlock_irqrestore(&np->swdev_q_lock, flags);
 	mutex_lock(&np->swdev_lock);
 	/* entries learned by the IVS told to the bridge; MACs masked */
-	seq_printf(m, "ext armed %u ms %u told %u/%u cand %u runs %llu scans %llu gated %llu add %llu del %llu busy %llu conv %llu pin %u/%u pinlost %llu full %llu defer %llu miss %llu lifdiff %llu notbr %llu abort %llu err %llu nerr %llu over %llu last %d pinscan %llu stale %d fail %llu (next: swdev_ext_ms %u swdev_ext_max %u swdev_ext_lookup %u)\n",
+	seq_printf(m, "ext armed %u ms %u told %u/%u cand %u runs %llu scans %llu gated %llu add %llu del %llu busy %llu conv %llu pin %u/%u pinlost %llu pinfar %llu pinbr %u pindrop %llu pinpurge %llu full %llu defer %llu miss %llu lifdiff %llu notbr %llu abort %llu err %llu nerr %llu over %llu last %d pinscan %llu stale %d fail %llu (next: swdev_ext_ms %u swdev_ext_max %u swdev_ext_lookup %u)\n",
 		   np->ext_armed, np->ext_ms, np->ext_n, NP6X_EXT_MAX, np->ext_cand, np->ext_runs,
 		   np->ext_scans, np->ext_gated, np->ext_add, np->ext_del, np->ext_busy, np->ext_conv,
-		   READ_ONCE(np->ext_pin_n), NP6X_EXT_PIN_MAX, READ_ONCE(np->ext_pin_lost), np->ext_full,
+		   pin_n, NP6X_EXT_PIN_MAX, pin_held, pin_all - pin_held, pin_br, pin_drop, pin_purge, np->ext_full,
 		   np->ext_defer, np->ext_miss, np->ext_lifdiff, np->ext_notbr, np->ext_abort, np->ext_err,
 		   np->ext_nerr, np->ext_over, np->ext_last, READ_ONCE(np->ext_pin_scans),
 		   READ_ONCE(np->ext_pin_stale), READ_ONCE(np->ext_pin_scan_fail), READ_ONCE(swdev_ext_ms),
@@ -23731,6 +25616,10 @@ static int fnp6x_swdev_show(struct seq_file *m, void *v)
 		fnp6x_mac_str(ms, sizeof(ms), t->mac, READ_ONCE(swdev_scan_full));
 		seq_printf(m, "ext told %u mac %s vsid %#x lif %u vid %u\n", k, ms, t->vsid, t->lif, t->vid);
 	}
+	if (READ_ONCE(swdev_ext_trunk) || np->ext_tr_add || np->ext_tr_del || np->ext_tr_ft)
+		seq_printf(m, "ext trunk on %u in %#x add %llu del %llu ftdrop %llu\n",
+			   READ_ONCE(swdev_ext_trunk), fnp6x_swdev_tr_mask(np), np->ext_tr_add,
+			   np->ext_tr_del, np->ext_tr_ft);
 	/* trunkcfg[255]: live entry, its fields, what the VS wrote and read before */
 	if (!fnp6x_tbl_op(np, np->l->tbl_trunk_cfg, NP6X_TR255_IDX, d, false))
 		seq_printf(m, "tr255 %08x %08x %08x %08x mask %08x base %lu num %lu vld %u mtu_v4 %u mtu_v6 %u\n",
@@ -24976,7 +26865,7 @@ MODULE_PARM_DESC(ft_br1_smac, "a port of ours that is the only NP port of a brid
 
 static NP6X_PARAM_RO bool ft_sw_routed = true;
 np6x_param(ft_sw_routed, bool, 0644);
-np6x_param_desc(ft_sw_routed, "offload flows routed between two members of the VS (swdev=1, both ports in the bridge of the VS; ft_lan_lan applies): Y the SSE entry is inserted as for two routed ports (in LIF -> out LIF), whether the HW looks it up on a member port is settled in testing (W-S1..W-S5); flows with one end only in the VS: ft_sw_mixed; default Y now; N: refused, as before");
+np6x_param_desc(ft_sw_routed, "offload flows routed between two members of the VS (swdev=1, both ports in the bridge of the VS; ft_lan_lan applies): Y the SSE entry is inserted as for two routed ports (in LIF -> out LIF), whether the HW looks it up on a member port is settled in testing; flows with one end only in the VS: ft_sw_mixed; default Y now; N: refused, as before");
 
 /*
  * A flow routed between a member of the VS and a port out of it (wan, or
@@ -25001,15 +26890,15 @@ MODULE_PARM_DESC(ft_swm_face, "under ft_sw_mixed, a flow out to a member of the 
 
 static NP6X_PARAM_RO bool ft_swr_vskey = true;
 np6x_param(ft_swr_vskey, bool, 0644);
-np6x_param_desc(ft_swr_vskey, "under ft_sw_routed or ft_sw_mixed, the SSE entry of a flow whose input is a member of the VS in the W-S1 form (no VLAN form) is keyed pid_in = vsid 0x48 (72) and in_vid 0, the key of a frame switched by the IVS; taken at each insert; default Y, N = the LIF of the member and its VID (never hit); the VLAN form keeps the LIF of the member (not measured)");
+np6x_param_desc(ft_swr_vskey, "under ft_sw_routed or ft_sw_mixed, the SSE entry of a flow whose input is a member of the VS in the untagged form (no VLAN form) is keyed pid_in = vsid 0x48 (72) and in_vid 0, the key of a frame switched by the IVS; taken at each insert; default Y, N = the LIF of the member and its VID (never hit); the VLAN form keeps the LIF of the member (not measured)");
 
 static NP6X_PARAM_RO bool ft_swr_iswamac;
 np6x_param(ft_swr_iswamac, bool, 0644);
-np6x_param_desc(ft_swr_iswamac, "(B-ii): while one flow at least between two members of the VS (W-S1 form) whose rule writes the bridge MAC leaves by a member port, iswa_mac[LIF of that port] holds the bridge MAC; read before the first write, read back, put back after the last flow, at the leave, at a change of the bridge MAC and at the teardown (volatile table writes); default N, iswa_mac is not the source the NP writes on the wire; Y = entries already written put back at the next pass once N");
+np6x_param_desc(ft_swr_iswamac, "(B-ii): while one flow at least between two members of the VS (untagged form) whose rule writes the bridge MAC leaves by a member port, iswa_mac[LIF of that port] holds the bridge MAC; read before the first write, read back, put back after the last flow, at the leave, at a change of the bridge MAC and at the teardown (volatile table writes); default N, iswa_mac is not the source the NP writes on the wire; Y = entries already written put back at the next pass once N");
 
 static NP6X_PARAM_RO bool ft_swr_smac = true;
 np6x_param(ft_swr_smac, bool, 0644);
-np6x_param_desc(ft_swr_smac, "(B-ii): while one flow at least between two members of the VS, or from a port out of it (ft_sw_mixed), (W-S1 form) whose rule writes the bridge MAC leaves by a member port, src_mac of otrunk_portcfg[LIF of that port] (the source the queue block writes on the wire for an offloaded flow) holds the bridge MAC, sublink and link_id kept; read before the first write, read back, put back after the last flow, at the leave, at a change of the bridge MAC and at the teardown (volatile table writes); default Y, N = (source of the out port on the wire), entries already written put back at the next pass");
+np6x_param_desc(ft_swr_smac, "(B-ii): while one flow at least between two members of the VS, or from a port out of it (ft_sw_mixed), (untagged form) whose rule writes the bridge MAC leaves by a member port, src_mac of otrunk_portcfg[LIF of that port] (the source the queue block writes on the wire for an offloaded flow) holds the bridge MAC, sublink and link_id kept; read before the first write, read back, put back after the last flow, at the leave, at a change of the bridge MAC and at the teardown (volatile table writes); default Y, N = (source of the out port on the wire), entries already written put back at the next pass");
 
 /*
  * Upper br0.<vid> of the bridge of the VS:
@@ -25023,7 +26912,7 @@ MODULE_PARM_DESC(ft_swr_brvlan, "under ft_sw_routed and ft_vlan, offload the flo
 
 static unsigned int ft_swr_vkey = 1;	/* vsid 72 and vid 0 (best 1) */
 module_param(ft_swr_vkey, uint, 0644);
-MODULE_PARM_DESC(ft_swr_vkey, "under ft_sw_routed, key candidate of the SSE entry of a flow between two members of the VS in the VLAN form (fnp6x_ft_swr_key): 0 = LIF of the member and its VID (not measured), 1 = vsid and vid 0 (the W-S1 form, measured with one VS), 2 = vsid and the VID, 3 = LIF of the member and vid 0; vsid = the VS of the VID under ft_swr_vlvs, 0x48 (72) else; default 1 now (measured grid, 198/200 hits 3/3)");
+MODULE_PARM_DESC(ft_swr_vkey, "under ft_sw_routed, key candidate of the SSE entry of a flow between two members of the VS in the VLAN form (fnp6x_ft_swr_key): 0 = LIF of the member and its VID (not measured), 1 = vsid and vid 0 (the untagged form, measured with one VS), 2 = vsid and the VID, 3 = LIF of the member and vid 0; vsid = the VS of the VID under ft_swr_vlvs, 0x48 (72) else; default 1 now (measured grid, 198/200 hits 3/3)");
 
 /*
  * VLAN form (one VS per VID): a flow whose input is a member of the VS is
@@ -25075,14 +26964,14 @@ static unsigned int fnp6x_ft_swr_vsid_np(struct fnp6x *np, struct fnp6x_port *in
  * Bit t lifts that gate for the table t of fnp6x_swr_tbl, whatever
  * ft_swr_iswamac / ft_swr_smac (constants outside the debug build): bit 0
  * iswa_mac[LIF], bit 1 src_mac of otrunk_portcfg[LIF] (the source on the
- * wire); same writes as the W-S1 form
+ * wire); same writes as the untagged form
  * (read before, read back, put back). Outside the VLAN form nothing
  * changes. Taken at the next pass (a flow inserted or deleted, a leave, a
  * change of the bridge MAC): lowered, the entries written are put back
  * then. 0644 in every build, default 0 =.
  */
 /*
- * default 2, the table the W-S1 form writes (ft_swr_smac Y,
+ * default 2, the table the untagged form writes (ft_swr_smac Y,
  * ft_swr_iswamac N): src_mac of otrunk_portcfg is the source the queue
  * block writes on the wire for an offloaded flow, iswa_mac is not.
  * Without bit 1 the offloaded frames of the VLAN form
@@ -25090,7 +26979,7 @@ static unsigned int fnp6x_ft_swr_vsid_np(struct fnp6x *np, struct fnp6x_port *in
  * and 1, 2/39 and 2/38; mask 2 and 3, 38/38 and 39/39).
  */
 np6x_tune(ft_swr_iswamac_vl, 2, 1, 3, true,
-	  "B-ii in the VLAN form of the VS (vlan_filtering 1): bit 0 iswa_mac[LIF of the out member], bit 1 src_mac of otrunk_portcfg[LIF] hold the bridge MAC while a flow between two members whose rule writes it leaves by that port (read before, read back, put back); taken at the next pass; default 2 (src_mac only, as the W-S1 form with ft_swr_smac Y); 0: nothing in the VLAN form, as before");
+	  "B-ii in the VLAN form of the VS (vlan_filtering 1): bit 0 iswa_mac[LIF of the out member], bit 1 src_mac of otrunk_portcfg[LIF] hold the bridge MAC while a flow between two members whose rule writes it leaves by that port (read before, read back, put back); taken at the next pass; default 2 (src_mac only, as the untagged form with ft_swr_smac Y); 0: nothing in the VLAN form, as before");
 _Static_assert(NP6X_SWR_T_ISWA == 0 && NP6X_SWR_T_PCFG == 1, "ft_swr_iswamac_vl: bit t = table t");
 
 static const u32 fnp6x_swr_tbl[NP6X_SWR_T_NR] = {
@@ -25644,7 +27533,12 @@ struct fnp6x_ft_flow {
 	struct fnp6x_ctr2 ctr;		/* counters of the entry (ft_q_work, ft_ev_work), totals since the first insert, open segment of the entry; under ft_lock */
 	u64 rp, rb;			/* totals as reported */
 	struct nf_conn *ct;		/* what is left to report at the end, held; NULL: not counted, or let go */
-	unsigned long dt0, dqt;		/* first delete posted (before: first failure to post it), last query posted */
+	/*
+	 * dt0: first failure to post the delete; once posted, the first pass of
+	 * the confirmation that looked at it, then its first query after the last
+	 * post (the age bound counts from there); dqt: last query posted
+	 */
+	unsigned long dt0, dqt;
 	unsigned long dpt;		/* last delete posted */
 	struct list_head rnode;		/* np->ft_recent, epoch of the last insert, targeted for refusal rgen, query wanted */
 	struct list_head dnode;		/* (ft_ddr_stats): slot of the entry, jiffies and round of its last read, dds.fast */
@@ -25661,6 +27555,8 @@ struct fnp6x_ft_flow {
 	u32 qid;			/* cookie of its queries, 0: none */
 	unsigned int qperiod;		/* ms */
 	u32 dmark;			/* rank of the next event once its delete was posted (fnp6x_ev_after) */
+	u32 cseq;			/* rank of its last command posted (tx_cmd_seq): insert while live, delete once dead */
+	u32 ddj;			/* jiffies (low word, 0: none) it was handed to the dead list (ft_del_stop_ms) */
 	u32 t2, t2j;			/* type-2 messages of this flow, jiffies of the last one handled */
 	u32 rep, rgen;
 	u32 slot, dj, dgen;
@@ -25687,6 +27583,10 @@ struct fnp6x_ft_flow {
 		bool closed : 1;	/* a type-2 message came */
 		bool dw : 1;		/* on np->ft_dwait (its delete posted, awaiting confirmation) */
 		bool dq : 1;		/* a query of the dead list in flight */
+		bool dlook : 1;		/* looked at by a confirmation pass since its first post (dt0 from there) */
+		bool dqd : 1;		/* a query posted since the last post of its delete (dt0 from the first) */
+		bool dstop : 1;		/* settled by ft_del_stop_ms (flushed, or IPsec held): no second flush for it */
+		bool dfl : 1;		/* its entry dropped by a flush, none to come back: freed without its delete */
 		bool dhit : 1;		/* hit since the delete posted */
 		bool dcl : 1;		/* a type-2 message of its key came since (ft_del_closed) */
 		bool dcle : 1;		/* one discarded as queued before the post of the delete (ft_del_cl_early): no proof;
@@ -25826,6 +27726,23 @@ static bool fnp6x_ft_wr_turn(struct fnp6x *np);
 static bool fnp6x_act_on(const struct fnp6x *np);
 static u32 fnp6x_act_flow_tmo(const struct fnp6x *np, const struct fnp6x_ft_flow *fl);
 
+/* an insert may be posted now (C6), the ring cleaned first */
+static bool fnp6x_ft_ins_room(struct fnp6x *np)
+{
+	fnp6x_tx_clean_bh(np);
+	return fnp6x_ins_room(fnp6x_tx_guard_n(np), READ_ONCE(ft_ins_inflight));
+}
+
+/* a delete held: ft_del_inflight entries in flight, or (0) less than a quarter of the ring free */
+static bool fnp6x_ft_del_held(struct fnp6x *np)
+{
+	unsigned int cap = READ_ONCE(ft_del_inflight);
+
+	if (!cap)
+		return fnp6x_tx_free(&np->tx) < np->tx.size / 4;
+	return fnp6x_tx_guard_n(np) >= cap;
+}
+
 /* one insert (full entry) or delete (key) posted on the host queue; under ft_lock */
 static int fnp6x_ft_cmd(struct fnp6x *np, struct fnp6x_ft_flow *fl, bool insert)
 {
@@ -25850,18 +27767,18 @@ static int fnp6x_ft_cmd(struct fnp6x *np, struct fnp6x_ft_flow *fl, bool insert)
 		else
 			fnp6x_sse_entry4_stock(msg + NP6X_SSE_HDR_LEN, &fl->f);
 		len = fnp6x_sse_hdr(msg, NP6X_SSE_CMD_INSERT, NP6X_SSE_ENTRY_LEN, NP6X_SSE_HOSTQ);
-		/* (C6): no insert past ft_ins_inflight in flight, as on a full ring */
-		if (!fnp6x_ins_room(fnp6x_tx_inflight(np), READ_ONCE(ft_ins_inflight))) {
+		/* (C6): no insert past ft_ins_inflight commands in flight, as on a full ring */
+		if (!fnp6x_ft_ins_room(np)) {
 			np->ft_ins_hold++;
 			return -EBUSY;
 		}
 	} else {
 		/*
-		 * a quarter of the ring left to the frames of the host: a mass
+		 * the frames of the host keep the rest of the ring: a mass
 		 * delete goes on from the dead list, it does not stop the ports
 		 */
 		fnp6x_ft_cmds_taken(np);	/* the entries done taken back */
-		if (fnp6x_tx_free(&np->tx) < np->tx.size / 4) {
+		if (fnp6x_ft_del_held(np)) {
 			np->ft_del_ring++;
 			return -EBUSY;
 		}
@@ -25872,6 +27789,8 @@ static int fnp6x_ft_cmd(struct fnp6x *np, struct fnp6x_ft_flow *fl, bool insert)
 		return -EBUSY;
 	mutex_lock(&fnp6x_sse_lock);
 	ret = np->sse_ready ? fnp6x_sse_post(np, msg, len) : -ENODEV;
+	if (!ret)
+		fl->cseq = np->tx_cmd_seq;	/* every post is under this lock: ours is the last one */
 	mutex_unlock(&fnp6x_sse_lock);
 	np->wave.cur += !ret;
 	if (ret) {
@@ -26109,6 +28028,7 @@ static void fnp6x_ft_del_arm(struct fnp6x *np, struct fnp6x_ft_flow *fl)
 
 	if (!fl->dposts) {
 		fl->dt0 = jiffies;
+		fl->dlook = false;
 		np->ft_del_wait_n++;
 	}
 	if (fl->dposts < U8_MAX)
@@ -26117,6 +28037,7 @@ static void fnp6x_ft_del_arm(struct fnp6x *np, struct fnp6x_ft_flow *fl)
 	fl->dcl = false;
 	fl->gone = false;
 	fl->dq = false;
+	fl->dqd = false;
 	fl->dhit = false;
 	fnp6x_ft_rp_out(np, fl);
 	fnp6x_dds_out(np, fl);
@@ -26242,14 +28163,181 @@ static bool fnp6x_ft_del_failed(struct fnp6x *np, struct fnp6x_ft_flow *fl, unsi
 	return fl->retries == NP6X_FT_DEAD_LOG;
 }
 
+/* the command of rank @seq (tx_cmd_seq) taken back from the host TX ring, wrap-safe */
+static bool fnp6x_cmd_rank_taken(const struct fnp6x *np, u32 seq)
+{
+	return (s32)(READ_ONCE(np->tx_cmd_done) - seq) >= 0;
+}
+
+/*
+ * a deleted flow past ft_del_stop_ms whose delete is still to post, or
+ * posted but not taken by the NP, or posted again (the engine answered for
+ * its entry after an earlier delete was taken); a delete taken awaits its
+ * confirmation as before. Under ft_lock.
+ */
+static bool fnp6x_ft_stop_due(const struct fnp6x *np, const struct fnp6x_ft_flow *fl, unsigned long stop_j)
+{
+	if (!stop_j || fl->dstop || !fl->ddj || (s32)((u32)jiffies - fl->ddj) <= (s32)stop_j)
+		return false;
+	return !fl->dposts || fl->dposts > 1 || !fnp6x_cmd_rank_taken(np, fl->cseq);
+}
+
+/*
+ * a dead flow that a flush leaves without an entry for good: its delete
+ * posted (any insert of its own is ahead of it in the ring), or its insert
+ * taken before the flush began (@done: commands taken then). One whose
+ * insert is still in the ring would get its entry back: its delete is
+ * still to post.
+ */
+static bool fnp6x_ft_stop_clear(const struct fnp6x_ft_flow *fl, u32 done)
+{
+	return fl->dposts || (s32)(done - fl->cseq) >= 0;
+}
+
+/* a dead flow judged at a flush (or a skip): freed later, or due again ft_del_stop_ms on */
+static void fnp6x_ft_stop_judge(struct fnp6x_ft_flow *fl, u32 done)
+{
+	fl->dfl = fnp6x_ft_stop_clear(fl, done);
+	fl->dstop = fl->dfl;
+	if (!fl->dfl)
+		fl->ddj = (u32)jiffies ?: 1;
+}
+
+/*
+ * (ft_del_stop_ms) a delete not taken in time: every entry of the engine
+ * dropped by a flush (a register, not the host TX ring the delete may wait
+ * in), so that a deleted flow is no longer forwarded by the NP. A live flow
+ * whose insert was taken lost its entry: inserted again at its next offer
+ * (gone). The dead flows left without an entry for good
+ * (fnp6x_ft_stop_clear) are freed by the next passes, their deletes not
+ * posted: a mass delete is not left to drain at the pace of the engine;
+ * the others (an insert of theirs still in the ring) are due again
+ * ft_del_stop_ms later, at most one flush per such period.
+ * No flush when no command was taken since the last one (the engine took
+ * no insert since, a flush would drop nothing new): the dead flows are
+ * judged as at a flush. Never with IPsec sessions in the engine (inbound or
+ * outbound: the flush would drop them). Under ft_lock.
+ */
+static void fnp6x_ft_del_stop(struct fnp6x *np, unsigned int stop_ms)
+{
+	struct fnp6x_ft_flow *fl;
+	u32 done, done2;
+	bool idle;
+	int ret;
+
+	if (!stop_ms || READ_ONCE(np->ips_n) || READ_ONCE(np->ips_on)) {
+		list_for_each_entry(fl, &np->c.ft_dead, node)
+			fl->dstop = true;
+		list_for_each_entry(fl, &np->ft_dwait, node)
+			fl->dstop = true;
+		if (stop_ms)
+			np->ft_del_stop_ips++;
+		else
+			np->ft_del_late++;
+		dev_warn_ratelimited(np->dev, "ft: a delete not taken in %u ms, engine not flushed (%s)\n",
+				     stop_ms ? stop_ms : NP6X_DEL_LATE_MS,
+				     stop_ms ? "IPsec sessions held" : "ft_del_stop_ms 0");
+		return;
+	}
+	mutex_lock(&fnp6x_sse_lock);
+	done = READ_ONCE(np->tx_cmd_done);
+	idle = np->ft_del_stop && done == np->ft_stop_done;
+	ret = idle ? 0 : np->sse_ready ? fnp6x_sse_flush(np) : -ENODEV;
+	done2 = READ_ONCE(np->tx_cmd_done);
+	if (!ret && !idle)
+		np->ft_stop_done = done;	/* one taken during the flush makes the next one run */
+	mutex_unlock(&fnp6x_sse_lock);
+	if (ret) {
+		np->ft_del_stop_err++;
+		return;
+	}
+	/* the others (an insert still in the ring) due again ft_del_stop_ms later */
+	list_for_each_entry(fl, &np->c.ft_dead, node)
+		fnp6x_ft_stop_judge(fl, done);
+	list_for_each_entry(fl, &np->ft_dwait, node)
+		fnp6x_ft_stop_judge(fl, done);
+	if (idle) {
+		np->ft_del_stop_idle++;
+		return;
+	}
+	np->ft_del_stop++;
+	list_for_each_entry(fl, &np->c.ft_flows, node)
+		if (fl->cseq && (s32)(done2 - fl->cseq) >= 0)
+			fl->gone = true;
+	dev_warn_ratelimited(np->dev, "ft: a delete not taken in %u ms, engine flushed (%u flows to insert again)\n",
+			     stop_ms, np->c.ft_n);
+}
+
+/*
+ * the deletes still to post of the dead list posted in list order, until
+ * one is refused (host TX ring, write wave, engine: its error); 0 once
+ * none is left to post, at once when there is none. A flushed flow freed,
+ * a delete posted already put on ft_dwait, as ft_dead_work does. Under
+ * ft_lock.
+ */
+static int fnp6x_ft_dead_post(struct fnp6x *np)
+{
+	bool conf = READ_ONCE(del_confirm) && !np->c.ft_stopping;
+	struct fnp6x_ft_flow *fl, *t;
+	int ret;
+
+	list_for_each_entry_safe(fl, t, &np->c.ft_dead, node) {
+		if (np->c.ft_dead_n <= np->ft_del_wait_n)
+			break;		/* every one left is posted */
+		if (fl->dfl) {
+			np->ft_del_stop_free++;
+			fnp6x_ft_dead_free(np, fl);
+			continue;
+		}
+		if (fl->dposts) {
+			fnp6x_ft_dwait_add(np, fl);
+			continue;
+		}
+		ret = fnp6x_ft_cmd(np, fl, false);
+		if (ret)
+			return ret;
+		if (conf) {
+			fnp6x_ft_del_arm(np, fl);
+			fnp6x_ft_dwait_add(np, fl);
+		} else {
+			fnp6x_ft_dead_free(np, fl);
+		}
+	}
+	return 0;
+}
+
+static unsigned int fnp6x_ft_ev_drain(struct fnp6x *np, unsigned int max);
+
+/*
+ * (del_confirm) age of an unconfirmed delete: counted from the first pass
+ * of the confirmation that looked at it, not from its post (a long hold
+ * of ft_lock in between, a full policy walk, would age it unseen), then
+ * from its first query after the last post: the bound @tmo once a query
+ * was posted (its reply awaited that long), NP6X_DEL_NOQ_K times it while
+ * none could be posted (no room for one) or none can be (no cookie)
+ */
+#define NP6X_DEL_NOQ_K		4
+
+static bool fnp6x_ft_del_aged(struct fnp6x_ft_flow *fl, unsigned long tmo)
+{
+	if (!fl->dlook) {
+		fl->dlook = true;
+		fl->dt0 = jiffies;
+		return false;
+	}
+	return time_after(jiffies, fl->dt0 + (fl->dqd ? tmo : NP6X_DEL_NOQ_K * tmo));
+}
+
 static void fnp6x_ft_dead_work(struct work_struct *work)
 {
 	struct fnp6x *np = container_of(to_delayed_work(work), struct fnp6x, c.ft_dead_work);
 	bool conf = READ_ONCE(del_confirm) && !np->c.ft_stopping, bycl = READ_ONCE(ft_del_closed);
 	unsigned long tmo = fnp6x_del_tmo_j(), late_j = msecs_to_jiffies(NP6X_DEL_QLATE_MS);
 	unsigned long fb_j = msecs_to_jiffies(NP6X_DEL_FB_MS);
-	unsigned int n = NP6X_FT_DEAD_PASS, m, done = 0, dead, tmo_n = 0;
-	bool late = false, post_stop = false, q_stop = false, left = false;
+	unsigned int n = NP6X_FT_DEAD_PASS, fr = NP6X_FT_DEAD_PASS, m, done = 0, dead, tmo_n = 0;
+	unsigned int stop_ms = READ_ONCE(ft_del_stop_ms);
+	unsigned long stop_j = msecs_to_jiffies(stop_ms ? stop_ms : NP6X_DEL_LATE_MS);
+	bool late = false, post_stop = false, q_stop = false, left = false, stop = false;
 	struct fnp6x_ft_flow *fl, *t;
 	u64 t0 = local_clock(), t1;
 
@@ -26258,6 +28346,17 @@ static void fnp6x_ft_dead_work(struct work_struct *work)
 	np->ft_dead_lockw = fnp6x_umax32(np->ft_dead_lockw, fnp6x_ns_us(t0, t1));
 	/* deletes still to post first: their own budget */
 	list_for_each_entry_safe(fl, t, &np->c.ft_dead, node) {
+		stop |= fnp6x_ft_stop_due(np, fl, stop_j);
+		if (fl->dfl) {	/* flushed, no entry to come back: no delete to post */
+			if (!fr) {
+				left = true;
+				break;
+			}
+			fr--;
+			np->ft_del_stop_free++;
+			fnp6x_ft_dead_free(np, fl);
+			continue;
+		}
 		if (fl->dposts) {	/* posted by the flow table op: awaits its confirmation */
 			fnp6x_ft_dwait_add(np, fl);
 			continue;
@@ -26280,15 +28379,28 @@ static void fnp6x_ft_dead_work(struct work_struct *work)
 			fnp6x_ft_dead_free(np, fl);
 		}
 	}
-	/* then the confirmations: each flow looked at once, put back at the tail */
+	/*
+	 * then the confirmations: the messages already queued handled first
+	 * (type-2 messages and replies of queries that confirm deletes,
+	 * otherwise read by ft_ev_work only after this hold of ft_lock), each
+	 * flow looked at once, put back at the tail
+	 */
+	if (conf && np->ft_dwait_n)
+		np->ft_del_drain += fnp6x_ft_ev_drain(np, READ_ONCE(np->ft_ev_n));
 	m = min_t(unsigned int, np->ft_dwait_n, NP6X_FT_DWAIT_PASS);
 	list_for_each_entry_safe(fl, t, &np->ft_dwait, node) {
 		if (!m--)
 			break;
+		stop |= fnp6x_ft_stop_due(np, fl, stop_j);
+		if (fl->dfl) {
+			np->ft_del_stop_free++;
+			fnp6x_ft_dead_free(np, fl);
+			continue;
+		}
 		switch (fnp6x_del_step_cl(bycl, time_after(jiffies, fl->dpt + fb_j), fl->gone, fl->dhit, fl->dq,
 					  fl->dq && time_after(jiffies, fl->dqt + late_j),
 					  fl->dposts, NP6X_DEL_POSTS,
-					  !conf || time_after(jiffies, fl->dt0 + tmo), fl->qid != 0)) {
+					  !conf || fnp6x_ft_del_aged(fl, tmo), fl->qid != 0)) {
 		case NP6X_DEL_OK:
 			np->ft_del_ok++;
 			fnp6x_ft_dead_free(np, fl);
@@ -26321,10 +28433,16 @@ static void fnp6x_ft_dead_work(struct work_struct *work)
 			fl->dq = true;
 			fl->dhit = false;
 			fl->dqt = jiffies;
+			if (!fl->dqd) {
+				fl->dqd = true;
+				fl->dt0 = jiffies;	/* the age bound from its first query */
+			}
 			break;
 		}
 		list_move_tail(&fl->node, &np->ft_dwait);
 	}
+	if (stop && !np->c.ft_stopping)
+		fnp6x_ft_del_stop(np, stop_ms);
 	if ((!list_empty(&np->c.ft_dead) || !list_empty(&np->ft_dwait)) && !np->c.ft_stopping)
 		fnp6x_ft_dead_sched(np, done || left ? 1 : np->ft_del_wait_n ?
 				    max(msecs_to_jiffies(NP6X_DEL_PASS_MS), 1UL) :
@@ -26961,6 +29079,22 @@ static int fnp6x_ft_parse(struct fnp6x *np, struct fnp6x_port *in, struct flow_r
 	/* member of the VS: both ends under ft_sw_routed, one end under ft_sw_mixed */
 	fl->vs_in = READ_ONCE(in->swdev_in);
 	fl->vs_out = READ_ONCE(out->swdev_in);
+	/*
+	 * swdev_ext_trunk: entering by a bond whose trunk is a member of the VS
+	 * (lag 3), the frames are switched by the IVS as those of a member port
+	 * (srctgtact[trunk LIF] in the member form): keyed as for one, in the
+	 * untagged form only; the VLAN form, not measured, is refused
+	 */
+	if (READ_ONCE(swdev_ext_trunk) && (fl->lag & NP6X_FTL_IN_AGG) && fl->lag_ib < NP6X_LAG_N_ARR &&
+	    READ_ONCE(np->swtr[fl->lag_ib].in)) {
+		if (READ_ONCE(np->swtr[fl->lag_ib].vlan) || READ_ONCE(np->vl_on) || !READ_ONCE(ft_swr_vskey)) {
+			fl->vs_ref = true;
+			return NP6X_FT_R_PORT;
+		}
+		fl->vs_in = true;
+		if (!READ_ONCE(np->ext_tr_seen))
+			WRITE_ONCE(np->ext_tr_seen, true);
+	}
 	if (!fnp6x_ft_vs_ok(fl->vs_in, fl->vs_out, READ_ONCE(ft_sw_routed), READ_ONCE(ft_sw_mixed))) {
 		fl->vs_ref = true;
 		return NP6X_FT_R_PORT;
@@ -27474,7 +29608,7 @@ static u32 fnp6x_ft_evcap(const struct fnp6x *np)
  */
 static bool fnp6x_ft_q_fits(struct fnp6x *np, bool wait)
 {
-	u32 inf = fnp6x_tx_inflight(np), cap = READ_ONCE(ft_q_inflight);
+	u32 inf = fnp6x_tx_guard_n(np), cap = READ_ONCE(ft_q_inflight);
 	u32 evq = READ_ONCE(np->ft_ev_n), evcap = fnp6x_ft_evcap(np);
 	unsigned int ack = READ_ONCE(ft_q_ack_ms), wus = READ_ONCE(ft_q_wait_us);
 
@@ -27574,7 +29708,7 @@ static bool fnp6x_ft_dq_room(struct fnp6x *np, struct fnp6x_ft_flow *fl)
 		np->ft_dq_hold++;
 		return false;
 	}
-	if (!fnp6x_q_room(fnp6x_tx_inflight(np), READ_ONCE(ft_q_inflight), READ_ONCE(np->ft_ev_n),
+	if (!fnp6x_q_room(fnp6x_tx_guard_n(np), READ_ONCE(ft_q_inflight), READ_ONCE(np->ft_ev_n),
 			  fnp6x_ft_evcap(np))) {
 		np->ft_q_hold++;
 		return false;
@@ -28555,6 +30689,32 @@ static void fnp6x_ft_ev_one(struct fnp6x *np, const struct fnp6x_sse_ev *ev)
 }
 
 /*
+ * (del_confirm) at most @max events of the ring handled now, one at a
+ * time, by the dead list work before its confirmations; the events after
+ * them stay to ft_ev_work. Under ft_lock. Returns the number handled.
+ */
+static unsigned int fnp6x_ft_ev_drain(struct fnp6x *np, unsigned int max)
+{
+	struct fnp6x_sse_ev ev;
+	unsigned int n = 0;
+
+	while (n < max && !np->c.ft_stopping) {
+		spin_lock_bh(&np->ft_ev_lock);
+		if (!np->ft_ev_n) {
+			spin_unlock_bh(&np->ft_ev_lock);
+			break;
+		}
+		ev = np->ft_ev[np->ft_ev_head];
+		np->ft_ev_head = (np->ft_ev_head + 1) % np->ft_ev_cap;
+		np->ft_ev_n--;
+		spin_unlock_bh(&np->ft_ev_lock);
+		fnp6x_ft_ev_one(np, &ev);
+		n++;
+	}
+	return n;
+}
+
+/*
  * The events of the ring handled under ft_lock, in their order. Under
  * ft_ev_lot, one lot taken out under one hold of ft_ev_lock, handled,
  * ft_lock released, the work queued again while events wait; the
@@ -28630,6 +30790,15 @@ static void fnp6x_ft_ev_wq_free(void *data)
 
 	destroy_workqueue(np->ft_ev_wq);
 	np->ft_ev_wq = NULL;
+}
+
+/* the queue of xs_ft_work destroyed at the unbind (devm action, after fnp6x_lf_stop cancelled the work) */
+static void fnp6x_xs_wq_free(void *data)
+{
+	struct fnp6x *np = data;
+
+	destroy_workqueue(np->lf.xs_wq);
+	np->lf.xs_wq = NULL;
 }
 
 /* every flow of <table> entering on <port> (all: NULL) deleted (npcommon): unbind, shutdown */
@@ -29356,6 +31525,32 @@ static void fnp6x_lag_forget(struct fnp6x *np, struct fnp6x_lag *g)
 			fnp6x_ft_drop(np, fl);
 			g->ft_drop++;
 		}
+	mutex_unlock(&np->c.ft_lock);
+}
+
+/*
+ * swdev_ext_trunk: the flows entering by the bond of slot <bi> keyed as a
+ * member of the VS deleted (its trunk leaves the VS or changes form); the
+ * generation moved as by fnp6x_lag_forget, so that an insert parsed before
+ * is refused. Nothing done while the parameter is 0 and no such flow was
+ * ever parsed.
+ */
+static void fnp6x_ft_forget_swtr(struct fnp6x *np, unsigned int bi)
+{
+	struct fnp6x_ft_flow *fl, *tmp;
+	unsigned int n = 0;
+
+	if (!READ_ONCE(swdev_ext_trunk) && !READ_ONCE(np->ext_tr_seen))
+		return;		/* no flow keyed so was ever made */
+	mutex_lock(&np->c.ft_lock);
+	list_for_each_entry_safe(fl, tmp, &np->c.ft_flows, node)
+		if (fl->vs_in && (fl->lag & NP6X_FTL_IN_AGG) && fl->lag_ib == bi) {
+			fnp6x_ft_drop(np, fl);
+			n++;
+		}
+	if (n || READ_ONCE(swdev_ext_trunk))
+		smp_store_release(&np->lag_gen, np->lag_gen + 1);
+	np->ext_tr_ft += n;
 	mutex_unlock(&np->c.ft_lock);
 }
 
@@ -30385,9 +32580,306 @@ static int fnp6x_rxintc_show(struct seq_file *m, void *v)
 }
 
 /*
+ * the control bits of the transmit descriptors (txd_stock, txd_prio,
+ * txd_prio_renew, txd_qwait), logged once at probe when any is set
+ */
+static void fnp6x_txd_log(struct fnp6x *np)
+{
+	u32 c = fnp6x_txd_ctl(txd_stock, txd_prio, txd_prio_renew, txd_qwait);
+
+	if (txd_prio > NP6X_TXD2_PRIO_MAX)
+		dev_warn(np->dev, "txd_prio %u: 0 to %u only, 0 used\n", txd_prio, NP6X_TXD2_PRIO_MAX);
+	if (c)
+		dev_info(np->dev, "transmit descriptor word 2: prio %lu prio_renew %d qwait %d (bits %#010x)\n",
+			 FIELD_GET(NP6X_TXD2_PRIO, c), !!(c & NP6X_TXD2_PRIO_RENEW),
+			 !!(c & NP6X_TXD2_QWAIT), c);
+	if (READ_ONCE(txd_prio_mbps))
+		dev_info(np->dev, "host frames of each port: prio 1 qwait 1 (bits %#010x) under %u Mbit/s, burst %u bytes, prio 0 qwait 0 above; the settings above not used\n",
+			 (u32)NP6X_TXD2_TXP_FAST, READ_ONCE(txd_prio_mbps), READ_ONCE(txd_prio_burst));
+	if (READ_ONCE(txd_prio_mbps) && READ_ONCE(txd_prio_small) >= NP6X_TXP_WIRE_MIN)
+		dev_info(np->dev, "host frames of each port up to %u bytes on the wire: a bucket of their own, a quarter of the rate and of the burst\n",
+			 READ_ONCE(txd_prio_small));
+}
+
+/* ---------------------------------------------------------------- egress queues of the board ports */
+/*
+ * pdq_host_th, pdq_fwd_th: once at probe, after the table set-up, before
+ * the host rings start and with no port written here receiving, que_ctrl
+ * of each board port written once with its q0 field (admission threshold
+ * of class 0) set to pdq_host_th and its q1, q2, q3 fields (classes 1 to
+ * 3) set to pdq_fwd_th, the other bits as found; 0 leaves the field or
+ * fields as found. Not on a port of the 10G groups of a board with an
+ * external switch (xaui_init sets those), not on a queue that is not empty
+ * (bctrl 31:12 or bctrlx 23:12 not 0). Read back, the word found put back
+ * on a mismatch, one log line. Both 0 (default): nothing written, the word
+ * left by the boot loader, no log line. A value out of range in either:
+ * nothing written, one warning. Never written later: a que_ctrl written
+ * with traffic on froze the SoC. debugfs egress shows the words.
+ */
+static unsigned int pdq_host_th;
+module_param(pdq_host_th, uint, 0444);
+MODULE_PARM_DESC(pdq_host_th, "at probe, the admission threshold of class 0 (q0 field of que_ctrl, 1 to 63 except 15) in the output queue of each board port, the other bits as found, read back (default 0: q0 left as found, the value of the boot loader)");
+static unsigned int pdq_fwd_th;
+module_param(pdq_fwd_th, uint, 0444);
+MODULE_PARM_DESC(pdq_fwd_th, "at probe, the admission threshold of classes 1 to 3 (q1, q2 and q3 fields of que_ctrl, 1 to 63 except 15) in the output queue of each board port, written with pdq_host_th in one word, the other bits as found, read back (default 0: q1 to q3 left as found, the values of the boot loader)");
+
+enum {
+	NP6X_EGQ_READ,		/* read only (pdq_host_th and pdq_fwd_th 0) */
+	NP6X_EGQ_SKIP,		/* not a port of this set-up */
+	NP6X_EGQ_SAME,		/* the word already holds the value */
+	NP6X_EGQ_SET,		/* written and read back */
+	NP6X_EGQ_BUSY,		/* queue not empty: not written */
+	NP6X_EGQ_BAD,		/* refused or read back differs: the word found put back */
+};
+
+static const char *const fnp6x_egq_st_name[] = {
+	"read", "skipped", "already", "written", "busy, not written", "put back",
+};
+
+static bool fnp6x_egq_port(const struct fnp6x *np, unsigned int i)
+{
+	return (np->ports_mask & BIT(i)) &&
+	       !(np->bd->sw_mac && fnp6x_xg_mac(np->bd->ports[i].mac_port));
+}
+
+/*
+ * htx_pbamax: at probe, before the queue words, field 9:0 of xpx_qctlx of
+ * the same ports (empty queue only), every other bit as read, read back,
+ * the word found put back on a mismatch, one log line (default 0xfa).
+ * 0: nothing read or written here. Out of 1 to 0x1ff: nothing written,
+ * one warning.
+ */
+static void fnp6x_egq_pba_setup(struct fnp6x *np)
+{
+	unsigned int pba = htx_pbamax, i, n = 0, bad = 0;
+	char line[256];
+	int len = 0;
+
+	if (!pba)
+		return;
+	if (!fnp6x_egq_pba_ok(pba)) {
+		dev_warn(np->dev, "htx_pbamax %#x: 0 or 1 to %#x only, nothing written\n", pba, NP6X_EGQ_PBA_MAX);
+		return;
+	}
+	line[0] = 0;
+	for (i = 0; i < np->bd->nports && i < NP6X_NR_BOARD_PORTS; i++) {
+		unsigned int mac = np->bd->ports[i].mac_port;
+		u32 xo = NP6X_XPX_OFF(mac, NP6X_PQ_QCTLX), xwas, xwant, xrb;
+		u64 refused;
+		u8 st;
+
+		xwas = xrb = fnp6x_rd(np, xo);
+		xwant = fnp6x_egq_pba_word(xwas, pba);
+		if (!fnp6x_egq_port(np, i)) {
+			st = NP6X_EGQ_SKIP;
+		} else if (xwant == xwas) {
+			st = NP6X_EGQ_SAME;
+		} else if ((fnp6x_rd(np, NP6X_XPX_OFF(mac, NP6X_XPX_BCTRL)) & NP6X_EGQ_BC_BUSY) ||
+			   (fnp6x_rd(np, NP6X_XPX_OFF(mac, NP6X_XPX_BCTRLX)) & NP6X_EGQ_BX_BLOCKS)) {
+			st = NP6X_EGQ_BUSY;
+			bad++;
+		} else {
+			refused = np->wr_refused;
+			fnp6x_wr(np, xo, xwant);
+			xrb = fnp6x_rd(np, xo);
+			if (np->wr_refused == refused && xrb == xwant) {
+				st = NP6X_EGQ_SET;
+				n++;
+			} else {
+				fnp6x_wr(np, xo, xwas);
+				xrb = fnp6x_rd(np, xo);
+				st = NP6X_EGQ_BAD;
+				bad++;
+			}
+		}
+		len += scnprintf(line + len, sizeof(line) - len, " %s %#x -> %#x (%s)",
+				 np->bd->ports[i].name, xwas, xrb, fnp6x_egq_st_name[st]);
+	}
+	if (bad)
+		dev_warn(np->dev, "htx_pbamax %#x: xpx_qctlx%s; %u written, %u not\n", pba, line, n, bad);
+	else
+		dev_info(np->dev, "htx_pbamax %#x: xpx_qctlx%s; %u written\n", pba, line, n);
+}
+
+static void fnp6x_egq_setup(struct fnp6x *np)
+{
+	unsigned int th = READ_ONCE(pdq_host_th), fwd = READ_ONCE(pdq_fwd_th), i, n = 0, bad = 0;
+	char line[256];
+	int len = 0;
+
+	fnp6x_egq_pba_setup(np);
+	if ((th && !fnp6x_egq_th_ok(th)) || (fwd && !fnp6x_egq_th_ok(fwd))) {
+		dev_warn(np->dev, "pdq_host_th %u pdq_fwd_th %u: 0 or 1 to %u except %u only, nothing written\n",
+			 th, fwd, NP6X_EGQ_TH_MAX, NP6X_EGQ_TH_BAD);
+		th = fwd = 0;
+	}
+	line[0] = 0;
+	for (i = 0; i < np->bd->nports && i < NP6X_NR_BOARD_PORTS; i++) {
+		unsigned int mac = np->bd->ports[i].mac_port;
+		u32 off = NP6X_XPX_OFF(mac, NP6X_XPX_QUE_CTRL), was, want, rb;
+		u64 refused;
+		u8 st;
+
+		was = fnp6x_rd(np, off);
+		np->egq_before[i] = np->egq_after[i] = was;
+		np->egq_st[i] = NP6X_EGQ_READ;
+		if (!th && !fwd)
+			continue;
+		want = fnp6x_egq_word(was, th, fwd);
+		if (!fnp6x_egq_port(np, i)) {
+			st = NP6X_EGQ_SKIP;
+		} else if (want == was) {
+			st = NP6X_EGQ_SAME;
+		} else if ((fnp6x_rd(np, NP6X_XPX_OFF(mac, NP6X_XPX_BCTRL)) & NP6X_EGQ_BC_BUSY) ||
+			   (fnp6x_rd(np, NP6X_XPX_OFF(mac, NP6X_XPX_BCTRLX)) & NP6X_EGQ_BX_BLOCKS)) {
+			st = NP6X_EGQ_BUSY;
+			bad++;
+		} else {
+			refused = np->wr_refused;
+			np->egq_back = was;
+			np->egq_want = want;
+			np->egq_w = off;
+			fnp6x_wr(np, off, want);
+			rb = fnp6x_rd(np, off);
+			if (np->wr_refused == refused && rb == want) {
+				st = NP6X_EGQ_SET;
+				n++;
+			} else {
+				fnp6x_wr(np, off, was);
+				rb = fnp6x_rd(np, off);
+				st = NP6X_EGQ_BAD;
+				bad++;
+			}
+			np->egq_w = 0;
+			np->egq_after[i] = rb;
+		}
+		np->egq_st[i] = st;
+		len += scnprintf(line + len, sizeof(line) - len, " %s %#x -> %#x (%s)",
+				 np->bd->ports[i].name, was, np->egq_after[i], fnp6x_egq_st_name[st]);
+	}
+	if (!th && !fwd)
+		return;
+	if (bad)
+		dev_warn(np->dev, "pdq_host_th %u pdq_fwd_th %u: que_ctrl%s; %u written, %u not\n", th, fwd,
+			 line, n, bad);
+	else
+		dev_info(np->dev, "pdq_host_th %u pdq_fwd_th %u: que_ctrl%s; %u written\n", th, fwd, line, n);
+}
+
+/* read only words of the host transmit path, shown by debugfs egress (counters: by difference) */
+static const struct fnp6x_diag_reg fnp6x_egq_regs[] = {
+	{ 0x14628, "htx act_drop" }, { 0x14690, "htx dbg_act_drop" },
+	{ 0x14698, "htx dbg_slink_drop" }, { 0x146a0, "htx dbg_tso_drop" },
+	{ NP6X_HTX_TCC_CTRL, "htx tcc_ctrl" },
+	{ 0x2600, "iswq qhtx0 wpcnt" }, { 0x2608, "iswq qhtx0 rpcnt" },
+	{ 0x6270, "osw pba_ctl" }, { 0x6278, "osw pba_num" }, { 0x67e8, "osw dsp_qctl" },
+	{ 0x67f0, "osw ehp_thr0" }, { 0x67f8, "osw ehp_thr1" },
+	{ NP6X_OSW_HRX_THR0, "osw hrx_thr0" }, { NP6X_OSW_HRX_THR1, "osw hrx_thr1" },
+};
+
+/*
+ * debugfs egress (read only): pdq_host_th and pdq_fwd_th, then for each
+ * board port its que_ctrl at probe (before, after, state) and, while
+ * running, its output queue words now (que_ctrl and its four fields,
+ * bctrl and bctrlx raw and by field, pctrl, qctlx, frame and block
+ * counters with their differences, debug words); then the host transmit path (drop
+ * counters, credit control with its enable bit, egress switch words) and
+ * the host transmit ring (head, tail, completed, in flight, frames refused
+ * for a full ring).
+ */
+static int fnp6x_egq_show(struct seq_file *m, void *v)
+{
+	struct fnp6x *np = dev_get_drvdata(m->private);
+	bool live = READ_ONCE(np->running);
+	struct fnp6x_txq0_snap s;
+	unsigned int i;
+	u32 w;
+
+	seq_printf(m, "pdq_host_th %u pdq_fwd_th %u htx_pbamax %#x\n", READ_ONCE(pdq_host_th),
+		   READ_ONCE(pdq_fwd_th), htx_pbamax);
+	for (i = 0; i < np->bd->nports && i < NP6X_NR_BOARD_PORTS; i++) {
+		const struct fnp6x_port *p = np->port[i];
+		unsigned int mac = np->bd->ports[i].mac_port;
+		u32 b = NP6X_XPX_OFF(mac, 0), q, bc, bx, x, wp, rp, wb, rb;
+
+		seq_printf(m, "%s mac %u speed %d probe que_ctrl %#010x -> %#010x (%s)\n",
+			   np->bd->ports[i].name, mac, p ? READ_ONCE(p->speed) : 0, np->egq_before[i],
+			   np->egq_after[i], fnp6x_egq_st_name[np->egq_st[i]]);
+		if (!live)
+			continue;
+		q = fnp6x_rd(np, b + NP6X_XPX_QUE_CTRL);
+		bc = fnp6x_rd(np, b + NP6X_XPX_BCTRL);
+		bx = fnp6x_rd(np, b + NP6X_XPX_BCTRLX);
+		x = fnp6x_rd(np, b + NP6X_PQ_QCTLX);
+		seq_printf(m, "%s que_ctrl %#010x (q0 %u q1 %u q2 %u q3 %u) bctrl %#010x (frames 31:24 %lu, 23:12 %lu, limit 11:0 %lu) bctrlx %#010x (blocks 23:12 %lu) pctrl %#010x qctlx %#010x (htx_pbamax 9:0 %#lx, qx_limit 18:12 %#lx)\n",
+			   np->bd->ports[i].name, q, q & 0x3f, (q >> 8) & 0x3f, (q >> 16) & 0x3f,
+			   (q >> 24) & 0x3f, bc, FIELD_GET(NP6X_EGQ_BC_FRAMES, bc),
+			   FIELD_GET(NP6X_EGQ_BC_MID, bc), FIELD_GET(NP6X_EGQ_BC_LIMIT, bc), bx,
+			   FIELD_GET(NP6X_EGQ_BX_BLOCKS, bx), fnp6x_rd(np, b + NP6X_EGQ_PCTRL),
+			   x, FIELD_GET(NP6X_EGQ_X_PBA, x), FIELD_GET(NP6X_EGQ_X_QXL, x));
+		wp = fnp6x_rd(np, b + NP6X_EGQ_WPCNT);
+		rp = fnp6x_rd(np, b + NP6X_EGQ_RPCNT);
+		wb = fnp6x_rd(np, b + NP6X_EGQ_WBCNT);
+		rb = fnp6x_rd(np, b + NP6X_EGQ_RBCNT);
+		seq_printf(m, "%s wpcnt %#x rpcnt %#x (w-r %u) wbcnt %#x rbcnt %#x (w-r %u) dbg %#x %#x %#x\n",
+			   np->bd->ports[i].name, wp, rp, wp - rp, wb, rb, wb - rb,
+			   fnp6x_rd(np, b + NP6X_EGQ_DBG_PBRD), fnp6x_rd(np, b + NP6X_EGQ_DBG_PBAC),
+			   fnp6x_rd(np, b + NP6X_EGQ_DBG_MISC));
+	}
+	if (!live)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(fnp6x_egq_regs); i++) {
+		w = fnp6x_rd(np, fnp6x_egq_regs[i].off);
+		seq_printf(m, "%s %#x %#010x", fnp6x_egq_regs[i].name, fnp6x_egq_regs[i].off, w);
+		if (fnp6x_egq_regs[i].off == NP6X_HTX_TCC_CTRL)
+			seq_printf(m, " (en %d)", !!(w & NP6X_TCC_CTRL_EN));
+		seq_putc(m, '\n');
+	}
+	fnp6x_txq0_copy(np, &s);
+	if (s.ok)
+		seq_printf(m, "host tx ring head %u tail %u size %u done %#x inflight %u tx_busy %llu\n",
+			   s.head, s.tail, s.size, s.done,
+			   fnp6x_ring_inflight(s.done, s.tail, s.size), np->tx_busy);
+	return 0;
+}
+/* ---------------------------------------------------------------- end egress queues */
+
+/*
+ * debugfs egress: the queues above, then per port the counters of the
+ * priority meter of the host frames (copied under tx_lock)
+ */
+static int fnp6x_egress_show(struct seq_file *m, void *v)
+{
+	struct fnp6x *np = dev_get_drvdata(m->private);
+	struct fnp6x_txp t, s;
+	unsigned int i;
+
+	fnp6x_egq_show(m, v);
+	seq_printf(m, "txd_prio_mbps %u txd_prio_burst %u txd_prio_small %u\n", READ_ONCE(txd_prio_mbps),
+		   READ_ONCE(txd_prio_burst), READ_ONCE(txd_prio_small));
+	for (i = 0; i < np->bd->nports && i < NP6X_NR_BOARD_PORTS; i++) {
+		struct fnp6x_port *p = np->port[i];
+
+		if (!p)
+			continue;
+		spin_lock_bh(&np->tx_lock);
+		t = p->txp;
+		s = p->txps;
+		spin_unlock_bh(&np->tx_lock);
+		seq_printf(m, "%s host prio frames %llu bytes %llu normal frames %llu, bucket emptied %llu, tokens %lld%s\n",
+			   np->bd->ports[i].name, t.fast_frames, t.fast_bytes, t.normal_frames, t.overs,
+			   t.tok >> NP6X_TXP_SHIFT, t.over ? " (normal)" : "");
+		seq_printf(m, "%s host small prio frames %llu bytes %llu normal frames %llu, bucket emptied %llu, tokens %lld%s\n",
+			   np->bd->ports[i].name, s.fast_frames, s.fast_bytes, s.normal_frames, s.overs,
+			   s.tok >> NP6X_TXP_SHIFT, s.over ? " (normal)" : "");
+	}
+	return 0;
+}
+
+/*
  * debugfs rxcred (read only): rx_credits (state: not asked, written or
  * refused; xg_waitl, xg_waith read before and back at probe, now), the
- * osw hrx_thr words (never written by the driver outside osw_host_init),
+ * osw hrx_thr words (written at probe by hrx_thr, or osw_host_init),
  * the ring size of each served receive queue (qlen read now), and the
  * routing of rx_irq_route (at probe or later).
  */
@@ -30617,6 +33109,7 @@ static int fnp6x_ft_del_op(struct fnp *c, struct fnp_ft_flow *fl)
 	struct fnp6x_ft_flow *f = container_of(fl, struct fnp6x_ft_flow, c);
 	int ret;
 
+	f->ddj = (u32)jiffies ?: 1;
 	/* a dead flow is no longer checked for activity (as at its unlink) */
 	np->act_aband += !list_empty(&f->anode);
 	fnp6x_act_out(np, f);
@@ -30874,12 +33367,26 @@ static int fnp6x_ft_show(struct seq_file *m, void *v)
 		   np->ft_rq, np->ft_rp_drop, np->rp_pend, np->rp_left, np->ft_recent_n, np->ft_rp_over,
 		   np->ft_rp_late, np->ins_ep, clamp(READ_ONCE(np_ref_rounds), 1U, NP6X_FT_RP_ROUNDS_MAX),
 		   np->rp_wait, np->ft_rp_wto, np->ft_nomem, np->ft_noqid);
-	seq_printf(m, "ftdel confirm %d ms %u dead %u wait %u ok %llu tmo %llu hit %llu repost %llu q %llu noq %llu by_closed %u cl %llu cl_ok %llu cl_hit %llu cl_none %llu cl_ms %llu cl_free %llu dq_rate %u dq_hold %llu dq_ack_hold %llu del_wave_q %llu\n",
+	seq_printf(m, "ftdel confirm %d ms %u dead %u wait %u ok %llu tmo %llu hit %llu repost %llu q %llu noq %llu by_closed %u cl %llu cl_ok %llu cl_hit %llu cl_none %llu cl_ms %llu cl_free %llu dq_rate %u dq_hold %llu dq_ack_hold %llu del_wave_q %llu drain %llu\n",
 		   READ_ONCE(del_confirm), clamp(READ_ONCE(del_confirm_ms), 100U, 60000U),
 		   np->c.ft_dead_n, np->ft_del_wait_n, np->ft_del_ok, np->ft_del_tmo, np->ft_del_hit,
 		   np->ft_del_repost, np->ft_del_q, np->ft_del_noq, READ_ONCE(ft_del_closed), np->ft_del_cl,
 		   np->ft_del_cl_ok, np->ft_del_cl_hit, np->ft_del_cl_none, np->ft_del_cl_ms, np->ft_del_cl_free,
-		   READ_ONCE(ft_dq_rate), np->ft_dq_hold, np->ft_dq_ack_hold, np->del_wave_q);
+		   READ_ONCE(ft_dq_rate), np->ft_dq_hold, np->ft_dq_ack_hold, np->del_wave_q, np->ft_del_drain);
+	/* the bounds of the commands on the host TX ring, what they held, the flushes of ft_del_stop_ms */
+	{
+		struct fnp6x_ft_flow *d = list_first_entry_or_null(&np->c.ft_dead, struct fnp6x_ft_flow, node);
+
+		seq_printf(m, "ftguard cmds %u inflight %u free %u by_cmds %u ins_inflight %u ins_hold %llu del_inflight %u del_ring %llu q_inflight %u q_hold %llu sse_full %llu post_err %llu stop_ms %u stop %llu stop_ips %llu stop_err %llu dead_age_ms %u stop_idle %llu stop_free %llu cmd_seq %u cmd_done %u late %llu\n",
+			   fnp6x_tx_cmds(np), fnp6x_tx_inflight(np), np->tx.size ? fnp6x_tx_free(&np->tx) : 0,
+			   READ_ONCE(ft_guard_cmds), READ_ONCE(ft_ins_inflight), np->ft_ins_hold,
+			   READ_ONCE(ft_del_inflight), np->ft_del_ring, READ_ONCE(ft_q_inflight), np->ft_q_hold,
+			   np->sse_full, np->ft_post_err, READ_ONCE(ft_del_stop_ms), np->ft_del_stop,
+			   np->ft_del_stop_ips, np->ft_del_stop_err,
+			   d && d->ddj ? jiffies_to_msecs((u32)jiffies - d->ddj) : 0,
+			   np->ft_del_stop_idle, np->ft_del_stop_free,
+			   READ_ONCE(np->tx_cmd_seq), READ_ONCE(np->tx_cmd_done), np->ft_del_late);
+	}
 	/* (line 9 b) the event ring, as debugfs ftev, nothing zeroed here (a long file is shown twice) */
 	fnp6x_ftev_line(m, np, false);
 	list_for_each_entry(fl, &np->c.ft_flows, node) {
@@ -31060,6 +33567,7 @@ static int fnp6x_ftact_show(struct seq_file *m, void *v)
 
 static void fnp6x_lf_work(struct work_struct *w);
 static void fnp6x_xs_ft_work(struct work_struct *w);
+static void fnp6x_xs_full_work(struct work_struct *w);
 
 static void fnp6x_ft_init(struct fnp6x *np)
 {
@@ -31077,6 +33585,17 @@ static void fnp6x_ft_init(struct fnp6x *np)
 	INIT_DELAYED_WORK(&np->c.ft_dead_work, fnp6x_ft_dead_work);
 	INIT_DELAYED_WORK(&np->lf.work, fnp6x_lf_work);
 	INIT_WORK(&np->lf.xs_ft_work, fnp6x_xs_ft_work);
+	INIT_WORK(&np->lf.xs_full_work, fnp6x_xs_full_work);
+	/*
+	 * its own queue: unbound and high priority, so that the fast pass of
+	 * a policy event waits neither for the other work of the CPU of the
+	 * event nor behind lower priority tasks; one at a time. None: the
+	 * per-CPU queue. The full walk it queues runs at normal priority.
+	 */
+	np->lf.xs_wq = alloc_workqueue("fnp6x_xsft", WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (np->lf.xs_wq && devm_add_action_or_reset(np->dev, fnp6x_xs_wq_free, np))
+		np->lf.xs_wq = NULL;	/* destroyed by the action */
+	spin_lock_init(&np->lf.xq_lock);
 	INIT_LIST_HEAD(&np->lf.ents);
 	mutex_init(&np->lf.xs_lock);
 	hash_init(np->lf.park);
@@ -31275,6 +33794,9 @@ np6x_tune(lf_uni_syn_ms, 0, 3000, 120000, true,
  */
 np6x_tune(lf_xfrm_sel, 1, 1, 1, true,
 	  "1 = beside global xfrm policies, a routed IPv4 conntrack that no policy of any direction matches (selector, both directions, before and after NAT; bypass policies aside) is offloaded in clear, and an entry a policy added later matches is deleted at once; 0 = as before (any global outbound policy refuses every routed conntrack \"xfrm\") (default 1; writable, held entries looked at again at the next pass)");
+
+np6x_tune(xs_fast, 1, 1, 1, true,
+	  "1 = at a policy event, the flows of the flow table that the selector of that policy matches (both directions, before and after NAT) are taken back first, then every flow is checked again as before; 0 = the full walk only (default 1; writable, taken at the next policy event)");
 
 /* 
  * a flow dropped while its delete cannot be
@@ -32042,6 +34564,53 @@ static bool fnp6x_poldrop_on;
 static void fnp6x_poldrop_work_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(fnp6x_poldrop_work, fnp6x_poldrop_work_fn);
 
+/*
+ * (xs_fast) the selector of <xp> queued for the next fast pass; anything
+ * not modelled (no policy: a flush; a socket policy, an if_id, a mark,
+ * an interface, another family) or a full queue leaves the event to the
+ * full walk only. A new bypass (allow, no template, no security context)
+ * covers no flow: nothing to take back. An updated one is queued as any
+ * other: it replaces the policy of its selector whatever its priority, and
+ * may uncover a tunnel policy. Any context.
+ */
+static void fnp6x_xq_push(struct fnp6x_lf *l, const struct xfrm_policy *xp, int dir,
+			  const struct km_event *c)
+{
+	const struct xfrm_selector *sl;
+	struct fnp6x_xq_sel s = { };
+	unsigned long flags;
+	int ev = c ? c->event : 0, r;
+
+	if (!READ_ONCE(xs_fast))
+		return;
+	sl = xp ? &xp->selector : NULL;
+	if (ev == XFRM_MSG_NEWPOLICY && xp &&
+	    xp->action == XFRM_POLICY_ALLOW && !xp->xfrm_nr && !xp->security)
+		r = 1;
+	else if (sl && dir >= 0 && dir < XFRM_POLICY_MAX && !xp->if_id && !xp->mark.v &&
+		 !xp->mark.m && (ev == XFRM_MSG_NEWPOLICY || ev == XFRM_MSG_UPDPOLICY ||
+				 ev == XFRM_MSG_DELPOLICY || ev == XFRM_MSG_POLEXPIRE) &&
+		 fnp6x_xq_set(&s, xp->family, sl->family, sl->saddr.a6, sl->daddr.a6,
+			      sl->prefixlen_s, sl->prefixlen_d, sl->sport, sl->sport_mask,
+			      sl->dport, sl->dport_mask, sl->proto, sl->ifindex))
+		r = 0;
+	else
+		r = 2;
+	spin_lock_irqsave(&l->xq_lock, flags);
+	if (r == 1)
+		l->xs_fast_skip++;
+	else if (!r && fnp6x_xq_dup(l->xq, l->xq_n, &s))
+		l->xs_fast_dup++;	/* the queued one takes back the same flows */
+	else if (r || l->xq_n >= NP6X_XQ_MAX)
+		l->xs_fast_full++;
+	else {
+		if (!l->xq_n)
+			l->xq_t = local_clock();
+		l->xq[l->xq_n++] = s;
+	}
+	spin_unlock_irqrestore(&l->xq_lock, flags);
+}
+
 static int fnp6x_xs_notify_policy(struct xfrm_policy *xp, int dir, const struct km_event *c)
 {
 	struct fnp6x *np;
@@ -32068,7 +34637,11 @@ static int fnp6x_xs_notify_policy(struct xfrm_policy *xp, int dir, const struct 
 	np = rcu_dereference(fnp6x_lf_np);
 	if (np && !READ_ONCE(np->c.ft_stopping)) {
 		/* the flows of the flow table looked at again, lf_mode or not */
-		schedule_work(&np->lf.xs_ft_work);
+		fnp6x_xq_push(&np->lf, xp, dir, c);
+		if (np->lf.xs_wq)
+			queue_work(np->lf.xs_wq, &np->lf.xs_ft_work);
+		else
+			schedule_work(&np->lf.xs_ft_work);
 		if (READ_ONCE(lf_mode))
 			mod_delayed_work(system_wq, &np->lf.work, 0);
 	}
@@ -33447,23 +36020,270 @@ static u32 fnp6x_xs_gen(void)
  * block first). Lock order ft_lock then xs_lock (fnp6x_lf_guard); no
  * path takes ft_lock under xs_lock.
  */
+/*
+ * (xs_fast) the walk is a chain of cache misses: an entry, its tuple
+ * pointer, the two tuples. They are asked for ahead (prefetch), so that
+ * the walk waits only for the next entry of the lead: <*pa>, the lead,
+ * NP6X_XQ_AHEAD entries ahead of the flow at hand, moved on and its
+ * entry asked for; <*pb>, two entries behind it (its tuple pointer read
+ * from an entry asked for two steps ago), its tuples asked for: the
+ * tuple and both of its neighbours, those of either direction.
+ */
+#define NP6X_XQ_AHEAD		8
+#define NP6X_XQ_ROUNDS		4	/* fast passes in a row at most */
+#define NP6X_XS_WAIT_US		50	/* one wait for the NP to take deletes */
+#define NP6X_XS_STALL_MS	100	/* none taken for that long: the NP not awaited again in the run */
+#define NP6X_XS_WAIT_MS		8000	/* waits of a run (or of a nested fast pass) in all, at most */
+
+/*
+ * (xs_fast) the deletes a walk leaves to the dead list (refused: ring at
+ * ft_del_inflight, write wave; the next ones queue behind) posted by the
+ * walk itself, at the pace of the NP: ft_lock held (nothing comes in
+ * between), the NP awaited NP6X_XS_WAIT_US at a time; the rest of the
+ * ring stays to the frames of the host. Engine gone, none taken for
+ * NP6X_XS_STALL_MS, or NP6X_XS_WAIT_MS of waits in the run: the NP not
+ * awaited again in the run, the dead list posts what is left, as before.
+ * Under ft_lock.
+ */
+static void fnp6x_xs_flush(struct fnp6x *np)
+{
+	struct fnp6x_lf *l = &np->lf;
+	unsigned int left, last = UINT_MAX;
+	u64 t, ts = 0;
+	int ret;
+
+	while ((ret = fnp6x_ft_dead_post(np))) {
+		left = np->c.ft_dead_n - np->ft_del_wait_n;
+		t = local_clock();
+		if (left < last)
+			ts = t;		/* one taken: the stall counted from here */
+		last = left;
+		if (l->xs_wait_ns == U64_MAX)
+			return;
+		if (ret == -ENODEV || t - ts >= NP6X_XS_STALL_MS * NSEC_PER_MSEC ||
+		    l->xs_wait_ns >= NP6X_XS_WAIT_MS * NSEC_PER_MSEC) {
+			l->xs_wait_ns = U64_MAX;
+			l->xs_del_stop++;
+			return;
+		}
+		usleep_range(NP6X_XS_WAIT_US, 2 * NP6X_XS_WAIT_US);
+		t = local_clock() - t;
+		l->xs_wait_ns += t;
+		l->xs_waited += t;
+		l->xs_del_wait++;
+	}
+}
+
+/* (xs_fast) a covered flow deleted, at the pace of the NP; under ft_lock */
+static void fnp6x_xs_drop(struct fnp6x *np, struct fnp6x_ft_flow *fl)
+{
+	fnp6x_ft_drop(np, fl);
+	fnp6x_xs_flush(np);
+}
+
+static void fnp6x_xq_lead(struct list_head *h, struct fnp6x_ft_flow **pa)
+{
+	if (&(*pa)->node == h)
+		return;
+	*pa = list_next_entry(*pa, node);
+	prefetch(*pa);
+	prefetch(&(*pa)->tup);
+}
+
+static void fnp6x_xq_tuples(struct list_head *h, struct fnp6x_ft_flow **pb)
+{
+	const struct flow_offload_tuple_rhash *th;
+
+	if (&(*pb)->node == h)
+		return;
+	th = (const void *)READ_ONCE((*pb)->tup);
+	if (th) {
+		prefetch(th - 1);
+		prefetch(th);
+		prefetch(th + 1);
+	}
+	*pb = list_next_entry(*pb, node);
+}
+
+/*
+ * (xs_fast) the flows of the flow table that a queued selector matches
+ * deleted and torn down, before or inside the full walk (whose next flow
+ * <*cur> is stepped over when deleted here, NULL: none); again while
+ * events come in meanwhile, NP6X_XQ_ROUNDS passes at most: the events of
+ * later ones stay queued for the next call (the next yield of the full
+ * walk, or the run of the work they scheduled), and the full walk checks
+ * their flows anyway. Under ft_lock: only the flow at hand is deleted
+ * here, the entries ahead stay.
+ */
+static void fnp6x_xs_fast(struct fnp6x *np, struct fnp6x_ft_flow **cur)
+{
+	struct fnp6x_lf *l = &np->lf;
+	struct list_head *h = &np->c.ft_flows;
+	struct fnp6x_ft_flow *fl, *tmp, *pa, *pb;
+	struct flow_offload *flow;
+	struct fnp6x_xq_flow t[2];
+	unsigned int n, i, d, k = 0, round;
+	u64 t0, tq, us;
+
+	for (round = 0; ; round++) {
+		spin_lock_irq(&l->xq_lock);
+		n = round < NP6X_XQ_ROUNDS ? l->xq_n : 0;
+		if (round == NP6X_XQ_ROUNDS && l->xq_n)
+			l->xs_fast_cut++;	/* left queued for the next call */
+		memcpy(l->xq_run, l->xq, n * sizeof(l->xq[0]));
+		tq = l->xq_t;
+		l->xq_n -= n;
+		spin_unlock_irq(&l->xq_lock);
+		if (!n)
+			return;
+		t0 = local_clock();
+		pa = pb = list_first_entry(h, struct fnp6x_ft_flow, node);
+		prefetch(pa);
+		prefetch(&pa->tup);
+		for (i = 0; i < NP6X_XQ_AHEAD; i++) {
+			fnp6x_xq_lead(h, &pa);
+			if (i >= 2)
+				fnp6x_xq_tuples(h, &pb);
+		}
+		list_for_each_entry_safe(fl, tmp, h, node) {
+			const struct flow_offload_tuple *u;
+
+			fnp6x_xq_lead(h, &pa);
+			fnp6x_xq_tuples(h, &pb);
+			if (!(++k % 1024))
+				cond_resched();		/* ft_lock held: the list stays as it is */
+			flow = fnp6x_ft_tup_flow(fl->tup);
+			if (!flow)
+				continue;	/* lf, or no flow: left to the full walk */
+			u = &flow->tuplehash[0].tuple;
+			for (d = 0; d < 2; d++) {
+				const struct flow_offload_tuple *v = &flow->tuplehash[d].tuple;
+
+				memcpy(t[d].sa, &v->src_v6, u->l3proto == NFPROTO_IPV6 ? 16 : 4);
+				memcpy(t[d].da, &v->dst_v6, u->l3proto == NFPROTO_IPV6 ? 16 : 4);
+				t[d].sp = v->src_port;
+				t[d].dp = v->dst_port;
+			}
+			for (i = 0; i < n; i++)
+				if (l->xq_run[i].family == u->l3proto &&
+				    fnp6x_xq_hit(&l->xq_run[i], t, u->l4proto))
+					break;
+			if (i == n)
+				continue;
+			if (cur && *cur == fl)
+				*cur = tmp;
+			l->xs_fast_taken++;
+			if (flow->ct)
+				flow_offload_teardown(flow);
+			fnp6x_xs_drop(np, fl);
+		}
+		us = div_u64(local_clock() - t0, NSEC_PER_USEC);
+		WRITE_ONCE(l->xs_fast_us, min_t(u64, us, U32_MAX));
+		WRITE_ONCE(l->xs_fast_us_max, max(l->xs_fast_us_max, l->xs_fast_us));
+		WRITE_ONCE(l->xs_fast_runs, l->xs_fast_runs + 1);
+		WRITE_ONCE(l->xs_fast_nested, l->xs_fast_nested + !!cur);
+		/* from the oldest event this pass took to its end */
+		us = div_u64(local_clock() - tq, NSEC_PER_USEC);
+		WRITE_ONCE(l->xs_fast_lat, min_t(u64, us, U32_MAX));
+		WRITE_ONCE(l->xs_fast_lat_max, max(l->xs_fast_lat_max, l->xs_fast_lat));
+	}
+}
+
+/*
+ * (xs_fast) a run of a walk, or a fast pass nested in the full walk: the
+ * NP awaited again, NP6X_XS_WAIT_MS of waits at most; under ft_lock
+ */
+static void fnp6x_xs_run(struct fnp6x_lf *l)
+{
+	l->xs_wait_ns = 0;
+}
+
+/* deletes left to post at the end of a run (0: all posted); under ft_lock */
+static void fnp6x_xs_end(struct fnp6x *np)
+{
+	WRITE_ONCE(np->lf.xs_del_left, np->c.ft_dead_n - np->ft_del_wait_n);
+}
+
+/*
+ * A policy event: its fast pass (xs_fast), then the full walk queued, at
+ * normal priority, ft_lock released in between (the dead list, the
+ * offers and the counters of the flows go on). Queued after the event, it
+ * starts after it: every event is followed by a full walk that starts
+ * after it (one running at the event queued again); events before its
+ * start share it. Each work posts first the deletes left on the dead
+ * list, at the pace of the NP.
+ */
 static void fnp6x_xs_ft_work(struct work_struct *w)
 {
 	struct fnp6x *np = container_of(w, struct fnp6x, lf.xs_ft_work);
-	struct fnp6x_lf *l = &np->lf;
-	struct fnp6x_ft_flow *fl, *tmp;
-	struct flow_offload *flow;
-	unsigned int n = 0;
 
 	mutex_lock(&np->c.ft_lock);
 	if (np->c.ft_stopping) {
 		mutex_unlock(&np->c.ft_lock);
 		return;
 	}
+	fnp6x_xs_run(&np->lf);
+	if (READ_ONCE(xs_fast))
+		fnp6x_xs_flush(np);	/* deletes left unposted ahead of those of the pass */
+	fnp6x_xs_fast(np, NULL);
+	fnp6x_xs_end(np);
+	mutex_unlock(&np->c.ft_lock);
+	queue_work(system_unbound_wq, &np->lf.xs_full_work);
+}
+
+/*
+ * The full walk, ft_lock held to its end (its cursor and the list stay as
+ * they are). At its yields the fast pass of an event that came meanwhile
+ * (its deletes at the pace of the NP), half of the time at most: the
+ * next one not before as long again as the last walked, its waits for the
+ * NP left out (a pass long for its waits does not hold the next event back
+ * as long), so that a stream of events does not hold the walk back past
+ * twice its own length.
+ */
+static void fnp6x_xs_full_work(struct work_struct *w)
+{
+	struct fnp6x *np = container_of(w, struct fnp6x, lf.xs_full_work);
+	struct fnp6x_lf *l = &np->lf;
+	struct fnp6x_ft_flow *fl, *tmp;
+	struct flow_offload *flow;
+	unsigned int n = 0;
+	bool fast = READ_ONCE(xs_fast);
+	u64 t;
+
+	mutex_lock(&np->c.ft_lock);
+	if (np->c.ft_stopping) {
+		mutex_unlock(&np->c.ft_lock);
+		return;
+	}
+	fnp6x_xs_run(l);
+	if (fast)
+		fnp6x_xs_flush(np);	/* those a walk before this one left: not held to its end */
 	WRITE_ONCE(l->xs_ft_runs, l->xs_ft_runs + 1);
-	list_for_each_entry_safe(fl, tmp, &np->c.ft_flows, node) {
-		if (!(++n % 256))
+	for (fl = list_first_entry(&np->c.ft_flows, struct fnp6x_ft_flow, node);
+	     &fl->node != &np->c.ft_flows; fl = tmp) {
+		if (!(++n % 256)) {
 			cond_resched();		/* ft_lock is a mutex: the list stays as it is */
+			/* a later event's fast pass first; <fl> not looked at yet */
+			if (READ_ONCE(l->xq_n) && (t = local_clock()) >= l->xs_nest_t) {
+				u64 w0 = l->xs_waited, wb = l->xs_wait_ns;
+
+				/*
+				 * a budget of waits of its own: a run that gave
+				 * up earlier in the walk (NP paused, budget
+				 * spent) would leave the deletes of this event
+				 * unposted to the end of the walk; the walk's
+				 * own budget back after it
+				 */
+				fnp6x_xs_run(l);
+				fnp6x_xs_fast(np, &fl);
+				l->xs_wait_ns = wb;
+				t = local_clock() - t - (l->xs_waited - w0);
+				l->xs_nest_t = local_clock() + t;
+				if (&fl->node == &np->c.ft_flows)
+					break;
+			}
+		}
+		tmp = list_next_entry(fl, node);
 		if (!fl->tup)
 			continue;		/* lf: taken back by its worker (fnp6x_lf_xs_pass) */
 		WRITE_ONCE(l->xs_ft_seen, l->xs_ft_seen + 1);
@@ -33473,8 +36293,12 @@ static void fnp6x_xs_ft_work(struct work_struct *w)
 		WRITE_ONCE(l->xs_ft_taken, l->xs_ft_taken + 1);
 		if (flow && flow->ct)	/* ct set at allocation, kept to the free: a guard only */
 			flow_offload_teardown(flow);
-		fnp6x_ft_drop(np, fl);
+		if (fast)
+			fnp6x_xs_drop(np, fl);
+		else
+			fnp6x_ft_drop(np, fl);	/* xs_fast 0: as before */
 	}
+	fnp6x_xs_end(np);
 	mutex_unlock(&np->c.ft_lock);
 }
 
@@ -33715,6 +36539,17 @@ static int fnp6x_lf_show(struct seq_file *m, void *v)
 	/* flow table flows looked at again at a policy event, taken back (torn down), offers raced */
 	seq_printf(m, "xsft runs %llu seen %llu taken %llu race %llu\n", READ_ONCE(l->xs_ft_runs),
 		   READ_ONCE(l->xs_ft_seen), READ_ONCE(l->xs_ft_taken), READ_ONCE(l->xs_ft_race));
+	/*
+	 * fast passes at policy events (inside a full walk), taken back, events left to the full walk, bypasses;
+	 * waits for the NP to take the deletes of a walk, runs that gave up waiting, deletes left to post
+	 */
+	seq_printf(m, "xsfast on %u runs %llu nested %llu taken %llu full %llu skip %llu us %u max %u lat %u lmax %u cut %llu wq %u dup %llu wait %llu stop %llu left %u\n",
+		   READ_ONCE(xs_fast), READ_ONCE(l->xs_fast_runs), READ_ONCE(l->xs_fast_nested),
+		   READ_ONCE(l->xs_fast_taken), READ_ONCE(l->xs_fast_full), READ_ONCE(l->xs_fast_skip),
+		   READ_ONCE(l->xs_fast_us), READ_ONCE(l->xs_fast_us_max), READ_ONCE(l->xs_fast_lat),
+		   READ_ONCE(l->xs_fast_lat_max), READ_ONCE(l->xs_fast_cut), !!l->xs_wq,
+		   READ_ONCE(l->xs_fast_dup), READ_ONCE(l->xs_del_wait), READ_ONCE(l->xs_del_stop),
+		   READ_ONCE(l->xs_del_left));
 	return 0;
 }
 
@@ -33764,6 +36599,7 @@ static void fnp6x_lf_stop(struct fnp6x *np)
 	synchronize_rcu();
 	cancel_delayed_work_sync(&np->lf.work);
 	cancel_work_sync(&np->lf.xs_ft_work);
+	cancel_work_sync(&np->lf.xs_full_work);	/* queued by the one above only */
 	fnp6x_lf_tend(np, true, false);
 }
 
@@ -33874,6 +36710,19 @@ static int fnp6x_port_create(struct fnp6x *np, unsigned int idx)
 	if (!ndev)
 		return -ENOMEM;
 	SET_NETDEV_DEV(ndev, np->dev);
+	/*
+	 * A child node of the NP named as the port describes it (the conduit
+	 * of a switch, as "ethernet" of a DSA CPU port): its node, if any.
+	 * The device tree of these boards is static (no overlay): the node
+	 * lives as long as the NP node, no reference kept.
+	 */
+	if (np->dev->of_node) {
+		struct device_node *pn = of_get_child_by_name(np->dev->of_node,
+							      bp->name);
+
+		ndev->dev.of_node = pn;
+		of_node_put(pn);
+	}
 	strscpy(ndev->name, bp->name, IFNAMSIZ);
 	ndev->netdev_ops = &fnp6x_netdev_ops;
 	ndev->ethtool_ops = &fnp6x_ethtool_ops;
@@ -33912,6 +36761,9 @@ static int fnp6x_port_create(struct fnp6x *np, unsigned int idx)
 	np->port[idx] = p;
 	if (bp->lif < NP6X_MAX_LIF)
 		np->by_lif[bp->lif] = p;
+	rtnl_lock();
+	fnp6x_rx_big_update(np, 0);
+	rtnl_unlock();
 	return 0;
 }
 
@@ -34032,6 +36884,1250 @@ static const char * const fnp6x_wide_txt[] = {
 };
 
 /* fnp6x_ddr_regs as found at probe, before any write to the NP */
+/*
+ * Board with a link to an external switch: the XAUI words of the link as
+ * found at probe, before any write of this driver, and the lane-mode word
+ * of the system controller (0xfc000400), all read only
+ */
+static void fnp6x_xaui_snap(struct fnp6x *np)
+{
+	unsigned int i;
+
+	if (!np->bd->sw_mac)
+		return;
+	for (i = 0; i < NP6X_XAUI_NR; i++)
+		np->xaui_boot[i] = fnp6x_rd(np, fnp6x_xaui_off(i, np->bd->sw_mac));
+	np->xaui_sysc_boot = np->sys ? readl(np->sys + 0x100) : 0;
+	np->xaui_snapped = true;
+	dev_info(np->dev, "xaui at probe: cmn_ctrl %#x cmn_sts %#x clk_en %#x sysc 0x400 %#x, MAC %u txctl %#x rxtag %#x\n",
+		 np->xaui_boot[NP6X_XAUI_SDS], np->xaui_boot[NP6X_XAUI_SDS + 1],
+		 np->xaui_boot[NP6X_XAUI_SDS + 3], np->xaui_sysc_boot, np->bd->sw_mac,
+		 np->xaui_boot[NP6X_XAUI_USX + 0x48 / 4], np->xaui_boot[NP6X_XAUI_USX + 0x58 / 4]);
+}
+
+/*
+ * one indirect USXGMII operation of group <g> (xaui_init bit 3,
+ * np6xlite-hw.h NP6X_USX_CMD): data word, command word in format <fmt>,
+ * wait for bit 31 of the command word to read clear (NP6X_USX_POLLS x
+ * 10 us), read back of the data word for an even op. Each step told; a
+ * read back other than the stock check is told and counted, not an error.
+ * Returns -ETIMEDOUT when bit 31 still reads set (the caller stops the
+ * operations of the group), -EPERM on a refused write (probe stopped).
+ */
+static int fnp6x_usx_op(struct fnp6x *np, unsigned int g, struct fnp6x_usx_op o, unsigned int fmt)
+{
+	const u32 cmd = fnp6x_usx_cmd(fmt, o.op, o.reg), hi = fnp6x_usx_cmd_hi(o.op);
+	u32 first, now, rb = 0;
+	unsigned int polls = 0;
+
+	if (np->hw_fault)
+		return -EIO;
+	if (!fnp6x_rd_allowed(np->l, NP6X_USX_CMD(g)) || !fnp6x_rd_allowed(np->l, NP6X_USX_DATA(g)) ||
+	    !fnp6x_wr_ok(np, NP6X_USX_DATA(g), o.data) || !fnp6x_wr_ok(np, NP6X_USX_CMD(g), cmd) ||
+	    (fmt == NP6X_USX_FMT_64 && !fnp6x_wr_ok(np, NP6X_USX_CMD_HI(g), hi))) {
+		np->wr_refused++;
+		np->hw_fault = true;
+		dev_err(np->dev, "xaui usx group %u op %u reg %#x: write refused, stop\n", g, o.op, o.reg);
+		return -EPERM;
+	}
+	writel(o.data, np->base + NP6X_USX_DATA(g));
+	if (fmt == NP6X_USX_FMT_64)
+		writeq(((u64)hi << 32) | cmd, np->base + NP6X_USX_CMD(g));
+	else
+		writel(cmd, np->base + NP6X_USX_CMD(g));
+	first = now = readl(np->base + NP6X_USX_CMD(g));
+	while ((now & NP6X_USX_CMD_BUSY) && polls < NP6X_USX_POLLS) {
+		udelay(10);
+		polls++;
+		now = readl(np->base + NP6X_USX_CMD(g));
+	}
+	np->usx_ops++;
+	if (first & NP6X_USX_CMD_BUSY)
+		np->usx_busy++;
+	if (!(o.op & 1)) {
+		rb = readl(np->base + NP6X_USX_DATA(g));
+		if (!fnp6x_usx_rb_ok(rb, o.data))
+			np->usx_rb_bad++;
+	}
+	dev_info(np->dev, "xaui usx group %u op %u reg %#x data %#x: cmd %#x%s, read %#x then %#x after %u polls, data %s%#x%s\n",
+		 g, o.op, o.reg, o.data, cmd, fmt == NP6X_USX_FMT_64 ? " (64-bit)" : "", first, now,
+		 polls, (o.op & 1) ? "not read" : "read ", (o.op & 1) ? 0 : rb,
+		 (o.op & 1) ? "" : fnp6x_usx_rb_ok(rb, o.data) ? " (check ok)" : " (check off)");
+	if (now & NP6X_USX_CMD_BUSY) {
+		np->usx_stuck++;
+		dev_err(np->dev, "xaui usx group %u: command still busy (%#x), its other operations skipped\n",
+			g, now);
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* indirect operations <from> .. <to> - 1 of group <g>; false once one stays busy */
+static int fnp6x_usx_ops(struct fnp6x *np, unsigned int g, unsigned int from, unsigned int to,
+			 unsigned int fmt, bool *on)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = from; *on && i < to; i++) {
+		ret = fnp6x_usx_op(np, g, fnp6x_usx_op_at(i), fmt);
+		if (ret == -ETIMEDOUT)
+			*on = false;
+		else if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
+ * one word of xaui_init bits 6-8, 10 and 11 (<n>: MAC port, or index of a
+ * trunk word): through the guard (a refused write stops the probe, as the
+ * other words of xaui_init), read back and told when <log>; a read back
+ * other than <val> under <mask> is counted, not an error
+ */
+static int fnp6x_xpx_wr(struct fnp6x *np, const char *what, unsigned int n, u32 off, u32 val,
+			u32 mask, bool log)
+{
+	u32 before, rb;
+
+	if (np->hw_fault)
+		return -EIO;
+	if (!fnp6x_rd_allowed(np->l, off) || !fnp6x_wr_ok(np, off, val)) {
+		np->wr_refused++;
+		np->hw_fault = true;
+		dev_err(np->dev, "xaui %s %u: write %#x at %#x refused, stop\n", what, n, val, off);
+		return -EPERM;
+	}
+	before = readl(np->base + off);
+	writel(val, np->base + off);
+	rb = readl(np->base + off);
+	np->xpx_w++;
+	if ((rb & mask) != (val & mask))
+		np->xpx_rb_bad++;
+	if (log || (rb & mask) != (val & mask))
+		dev_info(np->dev, "xaui %s %u %#x: %#x -> %#x (wrote %#x)%s\n", what, n, off, before,
+			 rb, val, (rb & mask) != (val & mask) ? " (read back differs)" : "");
+	return 0;
+}
+
+/* one MAC word of xaui_init bits 6-8, 10 and 13, with <keep> bits as read */
+static int fnp6x_xpx_mac(struct fnp6x *np, const char *what, unsigned int port, u32 r, u32 val,
+			 u32 mask)
+{
+	return fnp6x_xpx_wr(np, what, port, NP6X_XPX_OFF(port, r), val, mask, true);
+}
+
+
+/*
+ * xaui_init bits 6-8, 10 and 13, at probe, before the 10G groups, on the MAC
+ * ports of xaui_macs (within ports 2-9): the queue words of the stock
+ * firmware first (rx_tag, que_ctrl, bctrl, bctrlx of each port, its
+ * queue set-up), then its MAC words (rx_ctrl, tx_ctrl, rx_max_len). The
+ * stock firmware plays its MAC set-up first; here no receive control of
+ * ours precedes a que_ctrl (a que_ctrl written with traffic on froze the
+ * SoC): the boot loader's DMA is stopped, the groups are not up, no port
+ * receives yet.
+ */
+static int fnp6x_xpx_init(struct fnp6x *np)
+{
+	unsigned int port;
+	int ret = 0;
+	u32 v;
+
+	if ((xaui_init & (NP6X_XAUI_INIT_RXTAG_ST | NP6X_XAUI_INIT_PRT2LNK)) &&
+	    !fnp6x_xaui_tag_ok(xaui_tag)) {
+		dev_err(np->dev, "xaui_tag %#x: 0 or %#x only, xaui_init stopped\n", xaui_tag,
+			NP6X_XAUI_TAG_DEF);
+		return -EINVAL;
+	}
+	for (port = NP6X_XG_MAC0; !ret && fnp6x_xg_mac(port); port++) {
+		if (!(xaui_macs & BIT(port)))
+			continue;
+		if (xaui_init & NP6X_XAUI_INIT_RXTAG_ST)
+			ret = fnp6x_xpx_mac(np, "MAC rx_tag", port, NP6X_XPX_RXTAG,
+					    NP6X_XPX_RXTAG_ST | (xaui_tag & NP6X_MAC_RX_PORT_TAG), ~0u);
+		else if (xaui_init & NP6X_XAUI_INIT_RXTAG) {
+			v = fnp6x_xpx_rxtag(fnp6x_rd(np, NP6X_XPX_OFF(port, NP6X_XPX_RXTAG)));
+			ret = fnp6x_xpx_mac(np, "MAC rx_tag", port, NP6X_XPX_RXTAG, v, ~0u);
+		}
+		if (!ret && (xaui_init & NP6X_XAUI_INIT_PDQ))
+			ret = fnp6x_xpx_mac(np, "MAC que_ctrl", port, NP6X_XPX_QUE_CTRL,
+					    NP6X_XPX_QUE_CTRL_VAL, ~0u);
+		if (!ret && (xaui_init & NP6X_XAUI_INIT_PDQ_RMW)) {
+			v = fnp6x_xpx_bctrl(fnp6x_rd(np, NP6X_XPX_OFF(port, NP6X_XPX_BCTRL)));
+			ret = fnp6x_xpx_mac(np, "MAC bctrl", port, NP6X_XPX_BCTRL, v,
+					    NP6X_XPX_BCTRL_MASK);
+		}
+		if (!ret && (xaui_init & NP6X_XAUI_INIT_PDQ_RMW)) {
+			v = fnp6x_xpx_bctrl(fnp6x_rd(np, NP6X_XPX_OFF(port, NP6X_XPX_BCTRLX)));
+			ret = fnp6x_xpx_mac(np, "MAC bctrlx", port, NP6X_XPX_BCTRLX, v,
+					    NP6X_XPX_BCTRL_MASK);
+		}
+	}
+	for (port = NP6X_XG_MAC0; !ret && fnp6x_xg_mac(port); port++) {
+		if (!(xaui_macs & BIT(port)) || !(xaui_init & NP6X_XAUI_INIT_XPX))
+			continue;
+		v = fnp6x_xpx_rx(fnp6x_rd(np, NP6X_XPX_OFF(port, NP6X_MAC_RX_CTRL)));
+		ret = fnp6x_xpx_mac(np, "MAC rx_ctrl", port, NP6X_MAC_RX_CTRL, v,
+				    NP6X_XPX_RX_KEEP | NP6X_XPX_RX_SET);
+		v = fnp6x_xpx_tx(fnp6x_rd(np, NP6X_XPX_OFF(port, NP6X_MAC_TX_CTRL)));
+		if (!ret)
+			ret = fnp6x_xpx_mac(np, "MAC tx_ctrl", port, NP6X_MAC_TX_CTRL, v, ~0u);
+		if (!ret)
+			ret = fnp6x_xpx_mac(np, "MAC rx_max_len", port, NP6X_MAC_RX_MAX_LEN,
+					    NP6X_XPX_RXLEN, ~0u);
+	}
+	return ret;
+}
+
+/*
+ * xaui_init bit 11: the physical trunk prefill of the stock firmware
+ * (its last act at probe), 16 mask words then 16 ctrl words, each read
+ * back (a difference told and counted)
+ */
+static int fnp6x_trunk_fill(struct fnp6x *np)
+{
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; i < NP6X_TRUNK_N && !ret; i++) {
+		ret = fnp6x_xpx_wr(np, "trunk mask", i, NP6X_TRUNK_MASK0 + 8 * i,
+				   NP6X_TRUNK_MASK_VAL, ~0u, false);
+		if (!ret)
+			ret = fnp6x_xpx_wr(np, "trunk ctrl", i, NP6X_TRUNK_CTRL0 + 8 * i, 0, ~0u,
+					   false);
+	}
+	if (!ret)
+		dev_info(np->dev, "xaui trunk: %#x-%#x = %#x, %#x-%#x = 0 (mask %#x read %#x, ctrl %#x read %#x)\n",
+			 NP6X_TRUNK_MASK0, NP6X_TRUNK_MASK0 + 8 * (NP6X_TRUNK_N - 1),
+			 NP6X_TRUNK_MASK_VAL, NP6X_TRUNK_CTRL0,
+			 NP6X_TRUNK_CTRL0 + 8 * (NP6X_TRUNK_N - 1), NP6X_TRUNK_MASK0,
+			 fnp6x_rd(np, NP6X_TRUNK_MASK0), NP6X_TRUNK_CTRL0,
+			 fnp6x_rd(np, NP6X_TRUNK_CTRL0));
+	return ret;
+}
+
+/*
+ * xaui_init bit 12: the ctrl word of physical trunk 0 as the stock
+ * firmware leaves it (two links, MAC ports 2 and 6), after the prefill
+ * of bit 11 that zeroes it; read back (a difference told and counted)
+ */
+static int fnp6x_trunk0_set(struct fnp6x *np)
+{
+	return fnp6x_xpx_wr(np, "trunk ctrl", 0, NP6X_TRUNK_CTRL0, NP6X_TRUNK_CTRL0_VAL, ~0u,
+			    true);
+}
+
+/*
+ * One entry of otrunk_prt2lnk (xaui_init bit 14): read before, the four
+ * data words and the write command through the guard (checked before the
+ * first write, a refused one stops the probe), then read back; a read back
+ * other than the entry is counted with the words of xaui_init, a command
+ * that stays busy stops the probe.
+ */
+static int fnp6x_prt2lnk_set(struct fnp6x *np, unsigned int idx, unsigned int port)
+{
+	u32 w[4] = { fnp6x_prt2lnk_ent(port), 0, 0, 0 }, b[4] = { }, r[4] = { };
+	unsigned int i;
+	int ret;
+
+	if (np->hw_fault)
+		return -EIO;
+	for (i = 0; i <= 4; i++) {
+		u32 off = i < 4 ? NP6X_PRT2LNK + 8 + 8 * i : NP6X_PRT2LNK,
+		    val = i < 4 ? w[i] : idx | NP6X_TBL_CMD_WRITE;
+
+		if (fnp6x_rd_allowed(np->l, off) && fnp6x_wr_ok(np, off, val))
+			continue;
+		np->wr_refused++;
+		np->hw_fault = true;
+		dev_err(np->dev, "xaui prt2lnk %u: write %#x at %#x refused, stop\n", idx, val, off);
+		return -EPERM;
+	}
+	ret = fnp6x_tbl_op(np, NP6X_PRT2LNK, idx, b, false);
+	if (!ret)
+		ret = fnp6x_tbl_op(np, NP6X_PRT2LNK, idx, w, true);
+	if (!ret)
+		ret = fnp6x_tbl_op(np, NP6X_PRT2LNK, idx, r, false);
+	if (ret) {
+		np->hw_fault = true;
+		dev_err(np->dev, "xaui prt2lnk %u: command busy, stop\n", idx);
+		return ret;
+	}
+	np->xpx_w++;
+	if (memcmp(w, r, sizeof(w)))
+		np->xpx_rb_bad++;
+	dev_info(np->dev, "xaui prt2lnk %u (MAC port %u): %08x %08x %08x %08x -> %08x %08x %08x %08x (wrote %#x)%s\n",
+		 idx, port, b[0], b[1], b[2], b[3], r[0], r[1], r[2], r[3], w[0],
+		 memcmp(w, r, sizeof(w)) ? " (read back differs)" : "");
+	return 0;
+}
+
+/* the non-zero entries of otrunk_prt2lnk, read (xaui_init bit 14, before its writes) */
+static void fnp6x_prt2lnk_log(struct fnp6x *np)
+{
+	unsigned int i, n = 0;
+	u32 d[4];
+
+	for (i = 0; i < NP6X_PRT2LNK_N; i++) {
+		if (fnp6x_tbl_op(np, NP6X_PRT2LNK, i, d, false))
+			break;
+		if (!(d[0] | d[1] | d[2] | d[3]))
+			continue;
+		if (n++ < 8)
+			dev_info(np->dev, "xaui prt2lnk %u found %08x %08x %08x %08x\n", i, d[0], d[1],
+				 d[2], d[3]);
+	}
+	dev_info(np->dev, "xaui prt2lnk: %u of %u entries read, %u not zero\n", i, NP6X_PRT2LNK_N, n);
+}
+
+/*
+ * xaui_init bit 14, after the prefill of bit 11: physical trunk 0 as the
+ * stock firmware sets it, in its order: for each MAC port of
+ * NP6X_TRUNK0_MACS, ascending, its otrunk_prt2lnk entry (index = rank)
+ * then its rx_tag with the port tag (bits 11:0) = xaui_tag (0: cleared, as
+ * the stock firmware leaves it; its frames then go to LIF 0); then trunk mask 0,
+ * then ctrl 0 in two writes (two links, base 0; then the word read with
+ * bit 31 set). Instead of bit 12.
+ */
+static int fnp6x_trunk0_st(struct fnp6x *np)
+{
+	unsigned int port, n = 0;
+	int ret = 0;
+	u32 v;
+
+	fnp6x_prt2lnk_log(np);
+	np->p2l_w = true;
+	for (port = NP6X_XG_MAC0; !ret && fnp6x_xg_mac(port); port++) {
+		if (!(NP6X_TRUNK0_MACS & BIT(port)))
+			continue;
+		ret = fnp6x_prt2lnk_set(np, n++, port);
+		if (ret)
+			break;
+		v = (fnp6x_rd(np, NP6X_XPX_OFF(port, NP6X_XPX_RXTAG)) & ~NP6X_MAC_RX_PORT_TAG) |
+		    (xaui_tag & NP6X_MAC_RX_PORT_TAG);
+		ret = fnp6x_xpx_mac(np, "MAC rx_tag (trunk)", port, NP6X_XPX_RXTAG, v, ~0u);
+	}
+	np->p2l_w = false;
+	if (!ret)
+		ret = fnp6x_xpx_wr(np, "trunk mask", 0, NP6X_TRUNK_MASK0, NP6X_TRUNK_MASK_VAL, ~0u,
+				   true);
+	if (!ret)
+		ret = fnp6x_xpx_wr(np, "trunk ctrl", 0, NP6X_TRUNK_CTRL0, NP6X_TRUNK_CTRL0_NUM, ~0u,
+				   true);
+	if (!ret)
+		ret = fnp6x_xpx_wr(np, "trunk ctrl", 0, NP6X_TRUNK_CTRL0,
+				   fnp6x_rd(np, NP6X_TRUNK_CTRL0) | NP6X_TRUNK_CTRL0_EN, ~0u, true);
+	return ret;
+}
+
+/*
+ * xaui_init bit 16, after stage D (which leaves 0x1548 all ones): the
+ * value of the stock firmware on this board, through the guard of
+ * xaui_init (open for this write only), read back and told
+ */
+static int fnp6x_xaui_crc(struct fnp6x *np)
+{
+	int ret;
+
+	if (!np->bd->sw_mac || !(xaui_init & NP6X_XAUI_INIT_CRC))
+		return 0;
+	np->xaui_w = true;
+	ret = fnp6x_xpx_wr(np, "crc", 0, NP6X_XG_CRC, NP6X_XG_CRC_ST, ~0u, true);
+	np->xaui_w = false;
+	return ret;
+}
+
+/*
+ * xaui_init (board with sw_mac): the two 10G groups of the link to the
+ * switch set up as the stock firmware does for a group in mode 4
+ * (np6xlite-hw.h, NP6X_MAC_TX_XG), in its order: the transmit control of
+ * their eight MAC ports first (bit 0), then per group the indirect
+ * operations around the lane words (bit 3, bit 1), the soft reset and
+ * group word (bit 1) and the FEC word (bit 2); before them the MAC words
+ * of bits 6-8 and 10 (fnp6x_xpx_init), after them the trunk prefill of
+ * bit 11 (fnp6x_trunk_fill), then trunk 0: its table, rx_tag, mask and
+ * ctrl of bit 14 (fnp6x_trunk0_st), or the ctrl word of bit 12 alone
+ * (fnp6x_trunk0_set). Bit 16 is played after stage D (fnp6x_xaui_crc),
+ * bits 15 and 17 at the open of the uplink. Only when the boot loader
+ * left the lane-mode word with the bits of the 10G groups set. Every
+ * direct write verified; the guard of these words is open while it runs.
+ * An indirect command still busy skips the other operations of its group
+ * and is told, not an error: the probe goes on.
+ */
+/*
+ * the 10G groups of xaui_init: per group the indirect operations around
+ * the lane words (bit 3, bit 1), the soft reset and group word (bit 1),
+ * the FEC word (bit 2); the guard of xaui_init open (caller). Also the
+ * relaunch of fnp6x_xlink_relaunch: the same words, the same values.
+ */
+static int fnp6x_xaui_groups(struct fnp6x *np)
+{
+	const unsigned int fmt = fnp6x_usx_fmt(xaui_init);
+	unsigned int g, k;
+	bool ind;
+	int ret = 0;
+
+	for (g = 0; g < NP6X_XG_GROUPS && !ret; g++) {
+		ind = (xaui_init & NP6X_XAUI_INIT_IND) && fmt != NP6X_USX_FMT_BAD;
+		ret = fnp6x_usx_ops(np, g, 0, NP6X_USX_PRE, fmt, &ind);
+		if (!ret && (xaui_init & NP6X_XAUI_INIT_USX))
+			for (k = 0; k < NP6X_XG_LANES && !ret; k++)
+				ret = fnp6x_wr_chk(np, "xaui usx lane", NP6X_USX_LANE(g, k),
+						   (xaui_init & NP6X_XAUI_INIT_LANE2) ?
+						   NP6X_USX_LANE_VAL2 : NP6X_USX_LANE_VAL,
+						   ~0u, false, true);
+		if (!ret)
+			ret = fnp6x_usx_ops(np, g, NP6X_USX_PRE, NP6X_USX_OPS, fmt, &ind);
+		if (!ret && (xaui_init & NP6X_XAUI_INIT_USX)) {
+			ret = fnp6x_wr_chk(np, "xaui psc reset", NP6X_SDS_PSC(g),
+					   NP6X_SDS_PSC_VAL, ~0u, false, true);
+			if (!ret)
+				ret = fnp6x_wr_chk(np, "xaui sds group", NP6X_SDS_GRP(g),
+						   NP6X_SDS_GRP_VAL, ~0u, false, true);
+		}
+		if (!ret && (xaui_init & NP6X_XAUI_INIT_FEC))
+			ret = fnp6x_wr_chk(np, "xaui usx fec", NP6X_USX_FEC(g),
+					   fnp6x_usx_fec(fnp6x_rd(np, NP6X_USX_FEC(g))), ~0u,
+					   true, true);
+	}
+	return ret;
+}
+
+/*
+ * the lane set-up of xaui_init: the transmit control of the eight MAC
+ * ports of the 10G groups (bit 0), then the groups; the stock firmware
+ * plays it once the switch is up. At probe (xaui_defer=N) or at the first
+ * open of the 10G port (fnp6x_xlink_open).
+ */
+static int fnp6x_xaui_lanes(struct fnp6x *np)
+{
+	unsigned int port;
+	bool w = np->xaui_w;
+	int ret = 0;
+
+	np->xaui_w = true;
+	for (port = NP6X_XG_MAC0; !ret && (xaui_init & NP6X_XAUI_INIT_MAC) && fnp6x_xg_mac(port);
+	     port++)
+		ret = fnp6x_wr_chk(np, "xaui MAC tx_ctrl", np->l->mac0 + port * np->l->mac_step +
+				   NP6X_MAC_TX_CTRL, NP6X_MAC_TX_XG, ~0u, false, true);
+	if (!ret)
+		ret = fnp6x_xaui_groups(np);
+	np->xaui_w = w;
+	return ret;
+}
+
+static bool fnp6x_xaui_defer(struct fnp6x *np)
+{
+	return xaui_defer && (xaui_init & (NP6X_XAUI_INIT_MAC | NP6X_XAUI_INIT_USX |
+					   NP6X_XAUI_INIT_FEC | NP6X_XAUI_INIT_IND));
+}
+
+static int fnp6x_xaui_init(struct fnp6x *np)
+{
+	const unsigned int fmt = fnp6x_usx_fmt(xaui_init);
+	int ret = 0;
+
+	if (!np->bd->sw_mac || !(xaui_init & NP6X_XAUI_INIT_ALL))
+		return 0;
+	if ((np->xaui_sysc_boot & NP6X_SYSC_XG_BITS) != NP6X_SYSC_XG_BITS) {
+		dev_err(np->dev, "xaui_init: sysc 0x400 %#x without the 10G groups, nothing written\n",
+			np->xaui_sysc_boot);
+		return -ENODEV;
+	}
+	if ((xaui_init & NP6X_XAUI_INIT_IND) && fmt == NP6X_USX_FMT_BAD)
+		dev_err(np->dev, "xaui_init %#x: bits 4 and 5 both set, no indirect operation\n",
+			xaui_init);
+	np->xaui_w = true;
+	if (xaui_init & (NP6X_XAUI_INIT_XPX | NP6X_XAUI_INIT_PDQ | NP6X_XAUI_INIT_PDQ_RMW |
+			 NP6X_XAUI_INIT_RXTAG | NP6X_XAUI_INIT_RXTAG_ST))
+		ret = fnp6x_xpx_init(np);
+	if (!ret && !fnp6x_xaui_defer(np))
+		ret = fnp6x_xaui_lanes(np);
+	if (!ret && (xaui_init & NP6X_XAUI_INIT_TRUNK))
+		ret = fnp6x_trunk_fill(np);
+	if (!ret && (xaui_init & NP6X_XAUI_INIT_PRT2LNK))
+		ret = fnp6x_trunk0_st(np);
+	else if (!ret && (xaui_init & NP6X_XAUI_INIT_TRUNK0))
+		ret = fnp6x_trunk0_set(np);
+	np->xaui_w = false;
+	if (!ret && fnp6x_xaui_defer(np)) {
+		np->xl.pending = true;
+		dev_info(np->dev, "xaui_init %#x: MAC and trunk words %u (ports %#x, read back differs %u); 10G lanes set up at the first open of the 10G port (xaui_defer)\n",
+			 xaui_init, np->xpx_w, xaui_macs & NP6X_XG_MAC_MASK, np->xpx_rb_bad);
+	} else if (!ret) {
+		dev_info(np->dev, "xaui_init %#x: 10G groups 0-%u set up, indirect operations %u (busy read %u, still busy %u, read back off %u), MAC and trunk words %u (ports %#x, read back differs %u)\n",
+			 xaui_init, NP6X_XG_GROUPS - 1, np->usx_ops, np->usx_busy, np->usx_stuck,
+			 np->usx_rb_bad, np->xpx_w, xaui_macs & NP6X_XG_MAC_MASK, np->xpx_rb_bad);
+	}
+	return ret;
+}
+
+/* ------------------------------------------- bring-up of the 10G link */
+
+/* the 10G port of a board with sw_mac, its lanes set up by xaui_init */
+static bool fnp6x_xlink_port(struct fnp6x *np, struct fnp6x_port *p)
+{
+	return np->bd->sw_mac && (np->bd->xport & BIT(p->idx)) &&
+	       (xaui_init & (NP6X_XAUI_INIT_USX | NP6X_XAUI_INIT_IND));
+}
+
+static const char *fnp6x_xlink_state_name(unsigned int st)
+{
+	static const char *const n[] = { "off", "check", "up", "down", "failed" };
+
+	return st < ARRAY_SIZE(n) ? n[st] : "?";
+}
+
+/* the two lanes read: those of the first two MAC ports of xaui_macs (default 2 and 6: lanes 0 and 4) */
+static void fnp6x_xlink_lanes(struct fnp6x_xlink *x)
+{
+	unsigned int port, n = 0;
+
+	x->lane[0] = 0;
+	x->lane[1] = 4;
+	for (port = NP6X_XG_MAC0; fnp6x_xg_mac(port) && n < 2; port++)
+		if (xaui_macs & BIT(port))
+			x->lane[n++] = port - NP6X_XG_MAC0;
+	if (n == 1)
+		x->lane[1] = x->lane[0];
+}
+
+/* one sample of the two lanes (read only), the test faults of xaui_fault taken */
+static bool fnp6x_xlink_sample(struct fnp6x *np)
+{
+	struct fnp6x_xlink *x = &np->xl;
+	unsigned int i, f;
+	bool ok = true;
+
+	for (i = 0; i < 2; i++) {
+		x->sts[i] = fnp6x_rd(np, NP6X_USX_PORT_STS(x->lane[i]));
+		x->com[i] = fnp6x_rd(np, NP6X_USX_COM_STS(x->lane[i]));
+		ok &= fnp6x_usx_locked(x->sts[i], x->com[i]);
+	}
+	f = READ_ONCE(xaui_fault);
+	if (f) {
+		WRITE_ONCE(xaui_fault, f - 1);
+		ok = false;
+	}
+	return ok;
+}
+
+/*
+ * every word of the link to the log, read only: the words of the xaui
+ * file (snapshot set), the SERDES status of the two groups, the port and
+ * common status of the eight lanes, the link training status; before
+ * any relaunch, as the failure is rare
+ */
+static void fnp6x_xlink_dump(struct fnp6x *np)
+{
+	unsigned int i;
+
+	dev_info(np->dev, "xdump eth_sts %08x %08x lt_sts %08x %08x\n",
+		    fnp6x_rd(np, NP6X_XAUI_ETH_STS(0)), fnp6x_rd(np, NP6X_XAUI_ETH_STS(1)),
+		    fnp6x_rd(np, NP6X_XAUI_LT_STS(0)), fnp6x_rd(np, NP6X_XAUI_LT_STS(1)));
+	for (i = 0; i < 2 * NP6X_XG_LANES; i++)
+		dev_info(np->dev, "xdump lane %u port_sts %08x com_sts %08x\n", i,
+			    fnp6x_rd(np, NP6X_USX_PORT_STS(i)), fnp6x_rd(np, NP6X_USX_COM_STS(i)));
+	for (i = 0; i + 3 < NP6X_XAUI_NR; i += 4)
+		dev_info(np->dev, "xdump %#07x %08x %#07x %08x %#07x %08x %#07x %08x\n",
+			    fnp6x_xaui_off(i, np->bd->sw_mac), fnp6x_rd(np, fnp6x_xaui_off(i, np->bd->sw_mac)),
+			    fnp6x_xaui_off(i + 1, np->bd->sw_mac), fnp6x_rd(np, fnp6x_xaui_off(i + 1, np->bd->sw_mac)),
+			    fnp6x_xaui_off(i + 2, np->bd->sw_mac), fnp6x_rd(np, fnp6x_xaui_off(i + 2, np->bd->sw_mac)),
+			    fnp6x_xaui_off(i + 3, np->bd->sw_mac), fnp6x_rd(np, fnp6x_xaui_off(i + 3, np->bd->sw_mac)));
+	for (; i < NP6X_XAUI_NR; i++)
+		dev_info(np->dev, "xdump %#07x %08x\n", fnp6x_xaui_off(i, np->bd->sw_mac),
+			    fnp6x_rd(np, fnp6x_xaui_off(i, np->bd->sw_mac)));
+}
+
+static void fnp6x_sds_snap(struct fnp6x *np, struct fnp6x_sds_snap *s)
+{
+	const struct fnp6x_layout *l = np->l;
+	unsigned int ln;
+
+	s->cmn = fnp6x_rd(np, l->serdes0 + NP6X_SDS_CMN_CTRL);
+	s->sts = fnp6x_rd(np, l->serdes0 + NP6X_SDS_CMN_STS);
+	s->clk = fnp6x_rd(np, l->serdes0 + NP6X_SDS_CLK_EN);
+	for (ln = 0; ln < 4; ln++) {
+		s->eth[ln] = fnp6x_rd(np, l->serdes0 + ln * l->serdes_step + NP6X_SDS_ETH_STS);
+		s->pwr[ln] = fnp6x_rd(np, l->serdes0 + ln * l->serdes_step + NP6X_SDS_PWR_STS);
+	}
+}
+
+/*
+ * The SERDES cycle of a relaunch (guard of xaui_init open, rtnl held):
+ * the common block torn down as the boot loader does before a disk boot
+ * and the stock firmware before it powers the SERDES (clk_en 0, cmn_ctrl
+ * bit 1 then bit 0 cleared), brought up again by fnp6x_serdes_setup (the
+ * bring-up of the probe, with its waits), then the lane set-up of the
+ * 10G groups (fnp6x_xaui_lanes, as at the open). Every write verified;
+ * the first mismatch or wait out of time stops it. One line with the
+ * SERDES words before and after; the lanes not back as before are told.
+ */
+static int fnp6x_xlink_serdes(struct fnp6x *np, struct fnp6x_port *p)
+{
+	const struct fnp6x_layout *l = np->l;
+	u32 cmn = l->serdes0 + NP6X_SDS_CMN_CTRL, clk = l->serdes0 + NP6X_SDS_CLK_EN;
+	struct fnp6x_xlink *x = &np->xl;
+	struct fnp6x_sds_snap a, b;
+	unsigned long t0 = jiffies;
+	unsigned int off;
+	int ret;
+
+	fnp6x_sds_snap(np, &a);
+	ret = fnp6x_wr_chk(np, "SERDES clk_en (cycle)", clk, NP6X_SDS_CLK_OFF, 0xffff, true, true);
+	if (!ret)
+		ret = fnp6x_wr_chk(np, "SERDES cmn_ctrl (cycle)", cmn, fnp6x_rd(np, cmn) & ~2u, ~0u,
+				   true, true);
+	if (!ret)
+		ret = fnp6x_wr_chk(np, "SERDES cmn_ctrl (cycle)", cmn, fnp6x_sds_cmn_off(fnp6x_rd(np, cmn)),
+				   ~0u, true, true);
+	if (!ret)
+		ret = fnp6x_serdes_setup(np, true) ? -EIO : 0;
+	if (!ret)
+		ret = fnp6x_xaui_lanes(np);
+	fnp6x_sds_snap(np, &b);
+	x->cycles++;
+	x->cycle_ms = jiffies_to_msecs(jiffies - t0);
+	off = fnp6x_sds_back(&a, &b);
+	if (off || ret)
+		x->cycle_bad++;
+	netdev_warn(p->ndev, "10G link: SERDES cycle %u, %u ms: cmn_ctrl %#x -> %#x, cmn_sts %#x -> %#x, clk_en %#x -> %#x, eth_sts %x %x %x %x -> %x %x %x %x, pwr_sts %x %x %x %x -> %x %x %x %x: %d, lanes not back as before %#x\n",
+		    x->cycles, x->cycle_ms, a.cmn, b.cmn, a.sts, b.sts, a.clk, b.clk,
+		    a.eth[0], a.eth[1], a.eth[2], a.eth[3], b.eth[0], b.eth[1], b.eth[2], b.eth[3],
+		    a.pwr[0], a.pwr[1], a.pwr[2], a.pwr[3], b.pwr[0], b.pwr[1], b.pwr[2], b.pwr[3],
+		    ret, off);
+	return ret;
+}
+
+/*
+ * a relaunch of the 10G link (rtnl held): the SERDES cycle of
+ * fnp6x_xlink_serdes (the common block, then the words of the 10G groups
+ * with the same values), through the guard of xaui_init; carrier off
+ * until the lanes lock again
+ */
+static int fnp6x_xlink_relaunch(struct fnp6x *np, struct fnp6x_port *p, const char *why)
+{
+	struct fnp6x_xlink *x = &np->xl;
+	int ret;
+
+	ASSERT_RTNL();
+	if (np->hw_fault)
+		return -EIO;
+	x->tries++;
+	x->relaunches++;
+	netif_carrier_off(p->ndev);
+	netdev_warn(p->ndev, "10G link: %s: relaunch %u of %u (SERDES cycle), link words before it:\n",
+		    why, x->tries, READ_ONCE(xaui_retries));
+	fnp6x_xlink_dump(np);
+	np->xaui_w = true;
+	ret = fnp6x_xlink_serdes(np, p);
+	np->xaui_w = false;
+	x->run = 0;
+	x->t0 = jiffies;
+	if (ret) {
+		x->state = NP6X_XL_FAILED;
+		netdev_err(p->ndev, "10G link: relaunch stopped (%d), carrier off\n", ret);
+		return ret;
+	}
+	if (xaui_check) {
+		x->state = NP6X_XL_CHECK;
+	} else {
+		/* carrier back at once: the switch driver checks its side again */
+		netif_carrier_on(p->ndev);
+	}
+	return 0;
+}
+
+/*
+ * open of the 10G port (rtnl held): the lane set-up deferred by
+ * xaui_defer, once; then, with xaui_check, a new check with a new budget
+ * of relaunches (the carrier comes from the poll)
+ */
+static int fnp6x_xlink_open(struct fnp6x *np, struct fnp6x_port *p)
+{
+	struct fnp6x_xlink *x = &np->xl;
+	int ret;
+
+	if (!fnp6x_xlink_port(np, p))
+		return 0;
+	if (x->pending) {
+		x->pending = false;
+		ret = fnp6x_xaui_lanes(np);
+		if (ret)
+			return ret;
+		netdev_info(p->ndev, "xaui_init %#x: 10G groups 0-%u set up at the open, indirect operations %u (busy read %u, still busy %u, read back off %u)\n",
+			    xaui_init, NP6X_XG_GROUPS - 1, np->usx_ops, np->usx_busy,
+			    np->usx_stuck, np->usx_rb_bad);
+	}
+	fnp6x_xlink_lanes(x);
+	x->tries = 0;
+	x->run = 0;
+	x->t0 = jiffies;
+	x->state = xaui_check ? NP6X_XL_CHECK : NP6X_XL_OFF;
+	return 0;
+}
+
+/* link poll of the 10G port with xaui_check (fnp6x_link_work); false: not this port */
+static bool fnp6x_xlink_poll(struct fnp6x *np, struct fnp6x_port *p)
+{
+	struct fnp6x_xlink *x = &np->xl;
+	unsigned int act, ms, budget = READ_ONCE(xaui_retries);
+	struct fnp6x_xlink before;
+	bool locked;
+
+	if (!xaui_check || !fnp6x_xlink_port(np, p) || x->state == NP6X_XL_OFF)
+		return false;
+	if (np->hw_fault)
+		return true;
+	locked = fnp6x_xlink_sample(np);
+	ms = jiffies_to_msecs(jiffies - x->t0);
+	before = *x;
+	act = fnp6x_xlink_step(x, locked, ms, fnp6x_link_poll_clamp(READ_ONCE(link_poll_ms)),
+			       budget);
+	switch (act) {
+	case NP6X_XLA_UP:
+		x->t_up = jiffies;
+		netif_carrier_on(p->ndev);
+		netdev_info(p->ndev, "10G link locked %u ms after its set-up (lanes %u/%u port_sts %#x/%#x com_sts %#x/%#x), relaunches %u of %u\n",
+			    ms, x->lane[0], x->lane[1], x->sts[0], x->sts[1], x->com[0], x->com[1],
+			    x->tries, budget);
+		break;
+	case NP6X_XLA_DOWN:
+		x->drops++;
+		netif_carrier_off(p->ndev);
+		netdev_warn(p->ndev, "10G link lost after %u ms up (lanes %u/%u port_sts %#x/%#x com_sts %#x/%#x): carrier off, not relaunched (drops %u)\n",
+			    jiffies_to_msecs(jiffies - x->t_up), x->lane[0], x->lane[1], x->sts[0],
+			    x->sts[1], x->com[0], x->com[1], x->drops);
+		break;
+	case NP6X_XLA_RELAUNCH:
+		/* never wait for the rtnl here (the stop path may hold it): next poll */
+		if (!rtnl_trylock()) {
+			*x = before;
+			break;
+		}
+		fnp6x_xlink_relaunch(np, p, "lanes not locked after the set-up");
+		rtnl_unlock();
+		break;
+	case NP6X_XLA_GIVE_UP:
+		x->gave_up++;
+		netif_carrier_off(p->ndev);
+		netdev_err(p->ndev, "10G link not locked after %u relaunches (lanes %u/%u port_sts %#x/%#x com_sts %#x/%#x): given up, carrier off until the lanes lock\n",
+			   x->tries, x->lane[0], x->lane[1], x->sts[0], x->sts[1], x->com[0],
+			   x->com[1]);
+		break;
+	}
+	return true;
+}
+
+/*
+ * ethtool -r of the 10G port, also the switch driver when its side of
+ * the link does not lock: a relaunch of the 10G link within the budget
+ * of xaui_retries (-EBUSY past it, carrier off), -EOPNOTSUPP on any other
+ * port; the budget is back NP6X_XL_REFILL_MS after the last relaunch
+ */
+static int fnp6x_nway_reset(struct net_device *ndev)
+{
+	struct fnp6x_port *p = netdev_priv(ndev);
+	struct fnp6x *np = p->np;
+	struct fnp6x_xlink *x = &np->xl;
+
+	if (!fnp6x_xlink_port(np, p))
+		return -EOPNOTSUPP;
+	if (!netif_running(ndev) || x->pending)
+		return -ENETDOWN;
+	x->asked++;
+	if (x->tries && time_after_eq(jiffies, x->t0 + msecs_to_jiffies(NP6X_XL_REFILL_MS)))
+		x->tries = 0;
+	if (x->tries >= READ_ONCE(xaui_retries)) {
+		x->refused++;
+		netdev_err(ndev, "10G link: relaunch asked, none left (%u of %u done, all back %u s after the last), link words:\n",
+			   x->tries, READ_ONCE(xaui_retries), NP6X_XL_REFILL_MS / 1000);
+		fnp6x_xlink_dump(np);
+		if (xaui_check) {
+			x->state = NP6X_XL_FAILED;
+			x->run = 0;
+			netif_carrier_off(ndev);
+		}
+		return -EBUSY;
+	}
+	return fnp6x_xlink_relaunch(np, p, "relaunch asked");
+}
+
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+/* the 10G port of the link, NULL when it has no interface */
+static struct fnp6x_port *fnp6x_xlink_find(struct fnp6x *np)
+{
+	unsigned int i;
+
+	for (i = 0; i < NP6X_NR_BOARD_PORTS; i++)
+		if (np->port[i] && fnp6x_xlink_port(np, np->port[i]))
+			return np->port[i];
+	return NULL;
+}
+
+/*
+ * debugfs "xstep" (board with sw_mac), trial access: the steps of the
+ * lane set-up played one at a time by hand, the same words with the same
+ * values as at the set-up, through the guard of xaui_init, rtnl held. One
+ * line of words separated by spaces, played in order:
+ *   g0, g1, g01  the groups of the steps that follow (default both)
+ *   mac          transmit control of MAC ports 2-9
+ *   pre, post    indirect operations before, after the lane words
+ *   lane         the four lane words of each group
+ *   psc, grp     soft reset, group word of each group
+ *   fec          FEC word of each group
+ *   groups       the whole set-up of the groups
+ *   serdes       the SERDES cycle of a relaunch (every SERDES lane down
+ *                for a while, the other ports too), then the groups
+ *   dump         every word of the link to the log (read only)
+ * Each step told in the log; the first failing step stops the line.
+ * Not counted in the relaunches of xaui_retries. Built with the 10G link
+ * diagnostics only.
+ */
+static int fnp6x_xstep_one(struct fnp6x *np, const char *w, unsigned int gm)
+{
+	const unsigned int fmt = fnp6x_usx_fmt(xaui_init);
+	bool ind = (xaui_init & NP6X_XAUI_INIT_IND) && fmt != NP6X_USX_FMT_BAD;
+	unsigned int g, k, port;
+	int ret = 0;
+
+	if (!strcmp(w, "dump")) {
+		fnp6x_xlink_dump(np);
+		return 0;
+	}
+	if (!strcmp(w, "groups"))
+		return fnp6x_xaui_groups(np);
+	if (!strcmp(w, "serdes")) {
+		struct fnp6x_port *p = fnp6x_xlink_find(np);
+
+		return p ? fnp6x_xlink_serdes(np, p) : -ENODEV;
+	}
+	if (!strcmp(w, "mac")) {
+		for (port = NP6X_XG_MAC0; !ret && fnp6x_xg_mac(port); port++)
+			ret = fnp6x_wr_chk(np, "xaui MAC tx_ctrl", np->l->mac0 + port * np->l->mac_step +
+					   NP6X_MAC_TX_CTRL, NP6X_MAC_TX_XG, ~0u, false, true);
+		return ret;
+	}
+	for (g = 0; g < NP6X_XG_GROUPS && !ret; g++) {
+		if (!(gm & BIT(g)))
+			continue;
+		if (!strcmp(w, "pre"))
+			ret = fnp6x_usx_ops(np, g, 0, NP6X_USX_PRE, fmt, &ind);
+		else if (!strcmp(w, "post"))
+			ret = fnp6x_usx_ops(np, g, NP6X_USX_PRE, NP6X_USX_OPS, fmt, &ind);
+		else if (!strcmp(w, "lane"))
+			for (k = 0; k < NP6X_XG_LANES && !ret; k++)
+				ret = fnp6x_wr_chk(np, "xaui usx lane", NP6X_USX_LANE(g, k),
+						   (xaui_init & NP6X_XAUI_INIT_LANE2) ?
+						   NP6X_USX_LANE_VAL2 : NP6X_USX_LANE_VAL,
+						   ~0u, false, true);
+		else if (!strcmp(w, "psc"))
+			ret = fnp6x_wr_chk(np, "xaui psc reset", NP6X_SDS_PSC(g),
+					   NP6X_SDS_PSC_VAL, ~0u, false, true);
+		else if (!strcmp(w, "grp"))
+			ret = fnp6x_wr_chk(np, "xaui sds group", NP6X_SDS_GRP(g),
+					   NP6X_SDS_GRP_VAL, ~0u, false, true);
+		else if (!strcmp(w, "fec"))
+			ret = fnp6x_wr_chk(np, "xaui usx fec", NP6X_USX_FEC(g),
+					   fnp6x_usx_fec(fnp6x_rd(np, NP6X_USX_FEC(g))), ~0u,
+					   true, true);
+		else
+			return -EINVAL;
+		if (!ind && (!strcmp(w, "pre") || !strcmp(w, "post")))
+			ret = ret ? ret : -ETIMEDOUT;
+	}
+	return ret;
+}
+
+static ssize_t fnp6x_xstep_write(struct file *f, const char __user *ubuf, size_t len,
+				 loff_t *ppos)
+{
+	struct fnp6x *np = f->private_data;
+	char buf[128], *line = buf, *w;
+	unsigned int gm = BIT(0) | BIT(1);
+	int ret = 0;
+
+	if (!len || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	rtnl_lock();
+	if (np->hw_fault || np->xl.pending) {
+		rtnl_unlock();
+		return np->hw_fault ? -EIO : -EAGAIN;
+	}
+	np->xaui_w = true;
+	while (!ret && (w = strsep(&line, " \t\n"))) {
+		if (!*w)
+			continue;
+		if (!strcmp(w, "g0") || !strcmp(w, "g1") || !strcmp(w, "g01")) {
+			gm = !strcmp(w, "g0") ? BIT(0) : !strcmp(w, "g1") ? BIT(1) : BIT(0) | BIT(1);
+			continue;
+		}
+		np->xl.manual++;
+		ret = fnp6x_xstep_one(np, w, gm);
+		dev_info(np->dev, "xstep %s (groups %#x): %d\n", w, gm, ret);
+	}
+	np->xaui_w = false;
+	rtnl_unlock();
+	return ret ? ret : len;
+}
+
+static const struct file_operations fnp6x_xstep_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = fnp6x_xstep_write,
+	.llseek = noop_llseek,
+};
+#endif /* CONFIG_FORTINET_NP6XLITE_XDIAG */
+
+static void fnp6x_xlink_show(struct seq_file *m, struct fnp6x *np)
+{
+	const struct fnp6x_xlink *x = &np->xl;
+	unsigned int i;
+
+	seq_printf(m, "link: state %s, set-up %s, check %s, relaunches %u of %u (all back at the open and %u s after the last), %u in all, asked %u (refused %u), given up %u, drops %u, manual steps %u\n",
+		   fnp6x_xlink_state_name(x->state),
+		   x->pending ? "pending (first open)" : fnp6x_xaui_defer(np) ? "at the open" : "at probe",
+		   xaui_check ? "on" : "off", x->tries, READ_ONCE(xaui_retries),
+		   NP6X_XL_REFILL_MS / 1000, x->relaunches,
+		   x->asked, x->refused, x->gave_up, x->drops, x->manual);
+	seq_printf(m, "SERDES cycles %u (not back as before %u, last %u ms)\n",
+		   x->cycles, x->cycle_bad, x->cycle_ms);
+	seq_printf(m, "SERDES order %#x (last run %#x), fallbacks to the boot loader's order %u\n",
+		   fnp6x_sds_order(np), np->sds_ord, np->sds_fallbacks);
+	/* the lock bits of the eight lanes, now (read only) */
+	for (i = 0; i < 2 * NP6X_XG_LANES; i++)
+		seq_printf(m, "lane %u port_sts %08x com_sts %08x\n", i,
+			   fnp6x_rd(np, NP6X_USX_PORT_STS(i)), fnp6x_rd(np, NP6X_USX_COM_STS(i)));
+}
+
+/* "xaui": offset, word found at probe, word now ("*" when it changed) */
+static int fnp6x_xaui_show(struct seq_file *m, void *unused)
+{
+	struct fnp6x *np = dev_get_drvdata(m->private);
+	unsigned int i;
+	u32 now;
+
+	if (!np->xaui_snapped) {
+		seq_puts(m, "no snapshot taken at probe\n");
+		return 0;
+	}
+	fnp6x_xlink_show(m, np);
+	now = np->sys ? readl(np->sys + 0x100) : 0;
+	seq_printf(m, "sysc 0x400 %08x %08x%s\n", np->xaui_sysc_boot, now,
+		   now != np->xaui_sysc_boot ? " *" : "");
+	/* eth_sts of the SERDES of the two 10G groups, now (bit 2: signal detect) */
+	seq_printf(m, "eth_sts %#x %08x %#x %08x\n", NP6X_XAUI_ETH_STS(0),
+		   fnp6x_rd(np, NP6X_XAUI_ETH_STS(0)), NP6X_XAUI_ETH_STS(1),
+		   fnp6x_rd(np, NP6X_XAUI_ETH_STS(1)));
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+	/* port and common status of the USXGMII lanes 0-7, link training status of groups 0/1 */
+	for (i = 0; i < NP6X_XDIAG_USXS_NL; i++)
+		seq_printf(m, "usxs %u port_sts %#x %08x com_sts %#x %08x\n", i,
+			   NP6X_XDIAG_USXS(i) + 0x08, fnp6x_rd(np, NP6X_XDIAG_USXS(i) + 0x08),
+			   NP6X_XDIAG_USXS(i) + 0x38, fnp6x_rd(np, NP6X_XDIAG_USXS(i) + 0x38));
+	seq_printf(m, "lt_sts %#x %08x %#x %08x\n", 0x16a28, fnp6x_rd(np, 0x16a28), 0x16aa8,
+		   fnp6x_rd(np, 0x16aa8));
+#endif
+	for (i = 0; i < NP6X_XAUI_NR; i++) {
+		u32 off = fnp6x_xaui_off(i, np->bd->sw_mac);
+
+		now = fnp6x_rd(np, off);
+		seq_printf(m, "%#07x %08x %08x%s\n", off, np->xaui_boot[i], now,
+			   now != np->xaui_boot[i] ? " *" : "");
+	}
+	/* the open of the 10G port: word before, word after, word now (registers only) */
+	if (!np->xopen_have) {
+		seq_puts(m, "open: not seen\n");
+		return 0;
+	}
+	for (i = 0; i < NP6X_XOPEN_N; i++) {
+		static const char *const tn[] = { "prt2lnk0", "prt2lnk1", "lif_cfg1" };
+
+		if (i < NP6X_XOPEN_REGS)
+			seq_printf(m, "open %#07x %08x %08x %08x%s\n", fnp6x_xopen_off(i),
+				   np->xopen[0][i], np->xopen[1][i], fnp6x_rd(np, fnp6x_xopen_off(i)),
+				   np->xopen[0][i] != np->xopen[1][i] ? " *" : "");
+		else
+			seq_printf(m, "open %s %08x %08x%s\n", tn[i - NP6X_XOPEN_REGS],
+				   np->xopen[0][i], np->xopen[1][i],
+				   np->xopen[0][i] != np->xopen[1][i] ? " *" : "");
+	}
+	return 0;
+}
+
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+/*
+ * debugfs xdiag (np6xlite-xdiag.h), board with a 10G link only. A write is
+ * a list of commands, one per line ('#' starts a comment); a read returns
+ * the output of the last list, one line per word:
+ *   rd <off> [<n> [<step>]]   n words from off (<step> = 8 by default, n up to
+ *                             1024): "r <off> <value>"
+ *   tbl <base> <idx> [<n>]    read command of n entries (up to 64) of the
+ *                             table at base: "t <base> <idx> <d0> <d1> <d2> <d3>"
+ *   arm <s>                   open the writes for s seconds (1-600), budget
+ *                             of 256 writes; "disarm" closes them
+ *   wr <off> <val>            read, write, read back:
+ *                             "w <off> before <b> wrote <v> read <r> same|differs"
+ *   rmw <off> <mask> <val>    the same with (before & ~mask) | (val & mask)
+ *   twr <base> <idx> <d0> <d1> <d2> <d3>
+ *                             entry write of a table of the attachment of a
+ *                             port (fnp6x_xdiag_tbls, index below its size):
+ *                             entry read, written, read back:
+ *                             "T <base> <idx> before <4 words> wrote <4 words>
+ *                             read <4 words> same|differs" (one write of the
+ *                             budget)
+ * Every refusal is a line "e <command>: <why>". Every write is also told
+ * in the kernel log. Nothing is kept across a reload of the module.
+ */
+#define NP6X_XDIAG_OUT		(512 * 1024)
+#define NP6X_XDIAG_IN		(64 * 1024)
+
+static __printf(2, 3) void fnp6x_xd_out(struct fnp6x *np, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (np->xd_len >= NP6X_XDIAG_OUT - 1)
+		return;
+	va_start(ap, fmt);
+	np->xd_len += vscnprintf(np->xd_out + np->xd_len, NP6X_XDIAG_OUT - np->xd_len, fmt, ap);
+	va_end(ap);
+}
+
+static int fnp6x_xd_tbl_cmd(struct fnp6x *np, u32 base, u32 cmd, u32 *d);
+
+static void fnp6x_xd_tbl(struct fnp6x *np, u32 base, u32 idx)
+{
+	u32 d[4];
+
+	if (!fnp6x_xdiag_tbl_ok(base, idx)) {
+		fnp6x_xd_out(np, "e tbl %#x %u: refused\n", base, idx);
+		return;
+	}
+	if (fnp6x_xd_tbl_cmd(np, base, idx, d)) {
+		fnp6x_xd_out(np, "e tbl %#x %u: busy\n", base, idx);
+		return;
+	}
+	fnp6x_xd_out(np, "t %#07x %u %08x %08x %08x %08x\n", base, idx, d[0], d[1], d[2], d[3]);
+}
+
+/* one entry of a table: command <idx> (| write), wait, the data words read; 0 or -EBUSY */
+static int fnp6x_xd_tbl_cmd(struct fnp6x *np, u32 base, u32 cmd, u32 *d)
+{
+	unsigned int i;
+	u32 v;
+
+	writel(cmd, np->base + base);
+	if (readl_poll_timeout_atomic(np->base + base, v, !(v & NP6X_TBL_CMD_BUSY), 1, 1000))
+		return -EBUSY;
+	for (i = 0; i < 4; i++)
+		d[i] = readl(np->base + base + 8 + 8 * i);
+	return 0;
+}
+
+static bool fnp6x_xd_armed(struct fnp6x *np, const char *cmd, u32 off)
+{
+	if (!np->xd_armed || !time_before(jiffies, np->xd_deadline)) {
+		np->xd_armed = false;
+		fnp6x_xd_out(np, "e %s %#x: not armed\n", cmd, off);
+		return false;
+	}
+	if (!np->xd_budget) {
+		fnp6x_xd_out(np, "e %s %#x: budget spent\n", cmd, off);
+		return false;
+	}
+	return true;
+}
+
+static void fnp6x_xd_twr(struct fnp6x *np, u32 base, u32 idx, const u32 *w)
+{
+	u32 b[4], r[4];
+	unsigned int i;
+
+	if (!fnp6x_xd_armed(np, "twr", base))
+		return;
+	if (!fnp6x_xdiag_twr_ok(base, idx)) {
+		fnp6x_xd_out(np, "e twr %#x %u: refused\n", base, idx);
+		return;
+	}
+	if (fnp6x_xd_tbl_cmd(np, base, idx, b)) {
+		fnp6x_xd_out(np, "e twr %#x %u: busy\n", base, idx);
+		return;
+	}
+	np->xd_budget--;
+	np->xd_writes++;
+	for (i = 0; i < 4; i++)
+		writel(w[i], np->base + base + 8 + 8 * i);
+	if (fnp6x_xd_tbl_cmd(np, base, idx | NP6X_TBL_CMD_WRITE, r) ||
+	    fnp6x_xd_tbl_cmd(np, base, idx, r)) {
+		dev_info(np->dev, "xdiag: table %#x[%u] write busy\n", base, idx);
+		fnp6x_xd_out(np, "e twr %#x %u: busy after the write\n", base, idx);
+		return;
+	}
+	dev_info(np->dev, "xdiag: table %#x[%u] before %08x %08x %08x %08x wrote %08x %08x %08x %08x read %08x %08x %08x %08x\n",
+		 base, idx, b[0], b[1], b[2], b[3], w[0], w[1], w[2], w[3], r[0], r[1], r[2], r[3]);
+	fnp6x_xd_out(np, "T %#07x %u before %08x %08x %08x %08x wrote %08x %08x %08x %08x read %08x %08x %08x %08x %s\n",
+		     base, idx, b[0], b[1], b[2], b[3], w[0], w[1], w[2], w[3], r[0], r[1], r[2], r[3],
+		     memcmp(w, r, sizeof(r)) ? "differs" : "same");
+}
+
+static void fnp6x_xd_wr(struct fnp6x *np, u32 off, u32 mask, u32 val)
+{
+	u32 b, w, r;
+
+	if (!fnp6x_xd_armed(np, "wr", off))
+		return;
+	if (!fnp6x_xdiag_rd_ok(off)) {
+		fnp6x_xd_out(np, "e wr %#x: refused\n", off);
+		return;
+	}
+	b = readl(np->base + off);
+	w = (b & ~mask) | (val & mask);
+	if (!fnp6x_xdiag_wr_ok(off, w)) {
+		fnp6x_xd_out(np, "e wr %#x %#x: refused\n", off, w);
+		return;
+	}
+	np->xd_budget--;
+	np->xd_writes++;
+	writel(w, np->base + off);
+	r = readl(np->base + off);
+	dev_info(np->dev, "xdiag: %#07x before %08x wrote %08x read %08x\n", off, b, w, r);
+	fnp6x_xd_out(np, "w %#07x before %08x wrote %08x read %08x %s\n", off, b, w, r,
+		     r == w ? "same" : "differs");
+}
+
+static void fnp6x_xd_cmd(struct fnp6x *np, char *line)
+{
+	char *argv[7], *t;
+	unsigned int argc = 0, i;
+	u32 a[6] = { 0 };
+
+	while ((t = strsep(&line, " \t")))
+		if (*t) {
+			if (argc == ARRAY_SIZE(argv)) {
+				fnp6x_xd_out(np, "e %s: too many arguments\n", argv[0]);
+				return;
+			}
+			argv[argc++] = t;
+		}
+	if (!argc || argv[0][0] == '#')
+		return;
+	for (i = 1; i < argc; i++)
+		if (kstrtou32(argv[i], 0, &a[i - 1])) {
+			fnp6x_xd_out(np, "e %s: argument %u\n", argv[0], i);
+			return;
+		}
+	if (!strcmp(argv[0], "rd") && argc >= 2 && argc <= 4) {
+		u32 n = argc > 2 ? a[1] : 1, st = argc > 3 ? a[2] : 8;
+
+		if (!n || n > NP6X_XDIAG_MAX_N || !st || st & 3 || st > 0x1000) {
+			fnp6x_xd_out(np, "e rd %#x: count or step\n", a[0]);
+			return;
+		}
+		for (i = 0; i < n; i++) {
+			u32 off = a[0] + i * st;
+
+			if (fnp6x_xdiag_rd_ok(off))
+				fnp6x_xd_out(np, "r %#07x %08x\n", off, readl(np->base + off));
+			else
+				fnp6x_xd_out(np, "e rd %#x: refused\n", off);
+		}
+	} else if (!strcmp(argv[0], "tbl") && (argc == 3 || argc == 4)) {
+		u32 n = argc > 3 ? a[2] : 1;
+
+		if (!n || n > NP6X_XDIAG_TBL_N) {
+			fnp6x_xd_out(np, "e tbl %#x: count\n", a[0]);
+			return;
+		}
+		for (i = 0; i < n; i++)
+			fnp6x_xd_tbl(np, a[0], a[1] + i);
+	} else if (!strcmp(argv[0], "arm") && argc == 2) {
+		if (!a[0] || a[0] > NP6X_XDIAG_ARM_MAX) {
+			fnp6x_xd_out(np, "e arm %u: 1-%u s\n", a[0], NP6X_XDIAG_ARM_MAX);
+			return;
+		}
+		np->xd_armed = true;
+		np->xd_deadline = jiffies + a[0] * HZ;
+		np->xd_budget = NP6X_XDIAG_BUDGET;
+		fnp6x_xd_out(np, "a armed %u s, budget %u\n", a[0], np->xd_budget);
+	} else if (!strcmp(argv[0], "disarm") && argc == 1) {
+		np->xd_armed = false;
+		fnp6x_xd_out(np, "a disarmed, %u writes since load\n", np->xd_writes);
+	} else if (!strcmp(argv[0], "wr") && argc == 3) {
+		fnp6x_xd_wr(np, a[0], ~0u, a[1]);
+	} else if (!strcmp(argv[0], "rmw") && argc == 4) {
+		fnp6x_xd_wr(np, a[0], a[1], a[2]);
+	} else if (!strcmp(argv[0], "twr") && argc == 7) {
+		fnp6x_xd_twr(np, a[0], a[1], &a[2]);
+	} else {
+		fnp6x_xd_out(np, "e %s: unknown command or argument count\n", argv[0]);
+	}
+}
+
+static ssize_t fnp6x_xd_write(struct file *f, const char __user *ubuf, size_t len, loff_t *ppos)
+{
+	struct fnp6x *np = f->private_data;
+	char *buf, *p, *line;
+
+	if (!len || len > NP6X_XDIAG_IN)
+		return -EINVAL;
+	buf = memdup_user_nul(ubuf, len);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	mutex_lock(&np->xd_lock);
+	rtnl_lock();	/* no open and no table set-up of the driver meanwhile */
+	np->xd_len = 0;
+	np->xd_out[0] = 0;
+	p = buf;
+	while ((line = strsep(&p, "\n")))
+		fnp6x_xd_cmd(np, line);
+	rtnl_unlock();
+	mutex_unlock(&np->xd_lock);
+	kfree(buf);
+	return len;
+}
+
+static ssize_t fnp6x_xd_read(struct file *f, char __user *ubuf, size_t len, loff_t *ppos)
+{
+	struct fnp6x *np = f->private_data;
+	ssize_t ret;
+
+	mutex_lock(&np->xd_lock);
+	ret = simple_read_from_buffer(ubuf, len, ppos, np->xd_out, np->xd_len);
+	mutex_unlock(&np->xd_lock);
+	return ret;
+}
+
+static const struct file_operations fnp6x_xd_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = fnp6x_xd_read,
+	.write = fnp6x_xd_write,
+	.llseek = default_llseek,
+};
+
+static void fnp6x_xd_free(void *p)
+{
+	kvfree(p);
+}
+
+static void fnp6x_xd_debugfs(struct fnp6x *np)
+{
+	mutex_init(&np->xd_lock);
+	np->xd_out = kvzalloc(NP6X_XDIAG_OUT, GFP_KERNEL);
+	if (!np->xd_out || devm_add_action_or_reset(np->dev, fnp6x_xd_free, np->xd_out)) {
+		np->xd_out = NULL;
+		dev_warn(np->dev, "xdiag: no output buffer, not created\n");
+		return;
+	}
+	debugfs_create_file("xdiag", 0600, np->dbg, np, &fnp6x_xd_fops);
+	dev_info(np->dev, "xdiag: link diagnostics in debugfs (reads, armed volatile writes)\n");
+}
+#endif /* CONFIG_FORTINET_NP6XLITE_XDIAG */
+
 static void fnp6x_ddr_snap(struct fnp6x *np)
 {
 	unsigned int i;
@@ -34483,6 +38579,44 @@ static const struct file_operations fnp6x_combo_fops = {
 };
 #endif
 
+/*
+ * The board by the compatible of the machine, NULL for a machine with no
+ * table: never the table of another board (its DDR window may be RAM of
+ * Linux there).
+ */
+static const struct fnp6x_board *fnp6x_board_of(void)
+{
+	if (of_machine_is_compatible("fortinet,fg100f"))
+		return &fnp6x_board_100f;
+	if (of_machine_is_compatible("fortinet,fg80f"))
+		return &fnp6x_board_80f;
+	if (of_machine_is_compatible("fortinet,fg40f"))	/* the 40F and its variants */
+		return &fnp6x_board_40f;
+	return NULL;
+}
+
+/*
+ * The port LIFs of a board, checked before any access to the hardware:
+ * each one valid (fnp6x_board_lif_ok) and used by one port only.
+ */
+static int fnp6x_board_lifs_check(struct device *dev, const struct fnp6x_board *bd)
+{
+	u32 seen = 0;
+	unsigned int i;
+
+	for (i = 0; i < bd->nports; i++) {
+		const struct fnp6x_board_port *bp = &bd->ports[i];
+
+		if (!fnp6x_board_lif_ok(i, bp->lif) || (seen & BIT(bp->lif))) {
+			dev_err(dev, "board %s: port %s on LIF %u refused: not bound\n",
+				bd->name, bp->name, bp->lif);
+			return -EINVAL;
+		}
+		seen |= BIT(bp->lif);
+	}
+	return 0;
+}
+
 static int fnp6x_probe(struct platform_device *pdev)
 {
 	struct fnp6x *np;
@@ -34504,11 +38638,25 @@ static int fnp6x_probe(struct platform_device *pdev)
 	np->c.n_gstrings = ARRAY_SIZE(fnp6x_gstrings);
 	np->dev = &pdev->dev;
 	np->l = &fnp6x_layout_fsoc4;
-	/* the board by the compatible of the machine, the 40F otherwise */
-	np->bd = of_machine_is_compatible("fortinet,fg80f") ? &fnp6x_board_80f : &fnp6x_board_40f;
+	/* the board by the compatible of the machine, none otherwise */
+	np->bd = fnp6x_board_of();
+	if (!np->bd) {
+		dev_err(&pdev->dev, "no port table for this machine: not bound\n");
+		return -ENODEV;
+	}
+	/* link to the switch: the values of the board unless given */
+	if (!xaui_init)
+		xaui_init = np->bd->xaui_init;
+	if (np->bd->rx_credits)
+		rx_credits = true;
+	ret = fnp6x_board_lifs_check(&pdev->dev, np->bd);
+	if (ret)
+		return ret;
 	np->ddr = np->bd->ddr;		/* until fnp6x_ddr_pick */
 	fnp6x_vs_set(np->bd);
 	np->ports_mask = ports & GENMASK(np->bd->nports - 1, 0);
+	if (!np->bd->sw_mac || !(xaui_init & NP6X_XAUI_INIT_MAC))
+		np->ports_mask &= ~(unsigned int)np->bd->xport;
 	dev_info(np->dev, "board %s: %u ports, mask %#x\n", np->bd->name, np->bd->nports,
 		 np->ports_mask);
 	/*
@@ -34541,6 +38689,9 @@ static int fnp6x_probe(struct platform_device *pdev)
 	spin_lock_init(&np->ips_olock);
 	hash_init(np->ips_of);
 	xa_init_flags(&np->ips_ibx, XA_FLAGS_LOCK_BH);
+#if defined(CONFIG_XFRM) && defined(CONFIG_RPS)
+	np->pair_dec_seen = jiffies - NP6X_PAIR_STALE;	/* gate closed */
+#endif
 	spin_lock_init(&np->swdev_q_lock);
 	INIT_WORK(&np->swdev_fdb_work, fnp6x_swdev_fdb_work);
 	INIT_WORK(&np->lag_work, fnp6x_lag_work);	/* before any return (shutdown cancels it) */
@@ -34589,6 +38740,10 @@ static int fnp6x_probe(struct platform_device *pdev)
 	ret = dma_coerce_mask_and_coherent(np->dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+	if (rx_low_mem && dma_get_required_mask(np->dev) > DMA_BIT_MASK(32)) {
+		np->rx_gfp = GFP_DMA;
+		dev_info(np->dev, "RAM beyond the 32-bit DMA mask: receive buffers in ZONE_DMA\n");
+	}
 	/* MDC bit: closed list of the candidates */
 	if (!fnp6x_mdc_pin_valid(mdc_pin_wan) || !fnp6x_mdc_pin_valid(mdc_pin_lan)) {
 		dev_err(np->dev, "mdc_pin_wan %d / mdc_pin_lan %d: -1, 0, 8 or 10 only\n",
@@ -34691,6 +38846,7 @@ static int fnp6x_probe(struct platform_device *pdev)
 	mutex_init(&np->hifdrop_lock);
 	debugfs_create_devm_seqfile(np->dev, "hifdrop", np->dbg, fnp6x_hifdrop_show);
 	debugfs_create_devm_seqfile(np->dev, "rxcred", np->dbg, fnp6x_rxcred_show);
+	debugfs_create_devm_seqfile(np->dev, "egress", np->dbg, fnp6x_egress_show);
 	debugfs_create_devm_seqfile(np->dev, "gpio", np->dbg, fnp6x_gpio_show);
 	debugfs_create_devm_seqfile(np->dev, "swdev", np->dbg, fnp6x_swdev_show);
 	debugfs_create_devm_seqfile(np->dev, "mirror", np->dbg, fnp6x_mir_show);
@@ -34717,6 +38873,15 @@ static int fnp6x_probe(struct platform_device *pdev)
 	fnp6x_sse_debugfs(np);
 	debugfs_create_devm_seqfile(np->dev, "ddr", np->dbg, fnp6x_ddr_show);
 	fnp6x_ddr_snap(np);	/* before any write to the NP */
+	fnp6x_xaui_snap(np);	/* before any write to the NP */
+	if (np->bd->sw_mac)
+		debugfs_create_devm_seqfile(np->dev, "xaui", np->dbg, fnp6x_xaui_show);
+#ifdef CONFIG_FORTINET_NP6XLITE_XDIAG
+	if (np->bd->sw_mac)
+		debugfs_create_file("xstep", 0200, np->dbg, np, &fnp6x_xstep_fops);
+	if (np->bd->sw_mac)
+		fnp6x_xd_debugfs(np);
+#endif
 	fnp6x_ddr_pick(np);
 	fnp6x_tbl_pick(np);
 	if (fnp6x_ddr_in_ram(np))
@@ -34741,9 +38906,11 @@ static int fnp6x_probe(struct platform_device *pdev)
 		 */
 		if (!serdes_init)
 			return fnp6x_probe_idle(np, "SERDES down (set serdes_init=1 to bring it up)");
-		if (fnp6x_serdes_setup(np))
+		if (fnp6x_serdes_setup(np, false))
 			return fnp6x_probe_idle(np, "SERDES set-up stopped");
 	}
+	if (fnp6x_xaui_init(np))
+		return fnp6x_probe_idle(np, "xaui_init stopped");
 	/*
 	 * the boot loader's stage D comes right after its lane resets;
 	 * hwinit plays its sequence there instead, stage D when
@@ -34751,6 +38918,11 @@ static int fnp6x_probe(struct platform_device *pdev)
 	 */
 	if ((!hwinit || fnp6x_hwinit(np)) && tbl_init && fnp6x_tbl_init(np))
 		return fnp6x_probe_idle(np, "tbl_init stopped");
+	if (fnp6x_xaui_crc(np))
+		return fnp6x_probe_idle(np, "xaui_init crc stopped");
+	/* the output queues of the board ports, none written receiving, rings not started */
+	fnp6x_egq_setup(np);
+	fnp6x_txd_log(np);
 	fnp6x_ddr_blocks(np);	/* before any MAC receives */
 	fnp6x_cfg_jumbo(np);	/* before any MAC receives */
 	fnp6x_cwi_maxlen(np);	/* same window */

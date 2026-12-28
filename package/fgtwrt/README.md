@@ -95,6 +95,87 @@ current mode, 0 as set by 0x5d), read only. Loaded with
 both modes only: never in the configuration of a board. The boot firmware
 sets it again at the next reset.
 
+## Fan (FortiGate 100F)
+
+The boot firmware programs the three tables of the NCT7802Y with the same
+five points: 30/37/45/55/60 C to PWM 51/64/128/204/255. Table 1 follows
+the board sensor (temp1); fan 2 runs at the highest output of tables 1
+and 2, and table 2 reads a sensor that is not fitted, so it always gives
+its first point. The `points` strategy lowers duty cycles of points 1 to
+4 on every channel of `pwms` (`pwm1` and `pwm2`, that is tables 1 and 2;
+`pwmN_auto_pointM_pwm` only, never `pwmN_enable` nor the temperatures);
+point 5 stays at 255 (read only), so above the fourth point the chip
+still raises the fans up to full speed at 60 C by itself.
+
+`dyn` is the profile of the board when the configuration names none
+(`default_profile` of the capabilities, also set by the first boot); a
+configuration kept from an earlier image with `profile` `default` moves
+to `dyn` once (`default_profile_rev` of the capabilities, option
+`default_rev` of the section `fan`): `default` set again afterwards
+stays, other profiles are not touched. It
+sets points 1 to 4 once (`"duty": "1:40 2:40 3:40 4:80"`) and the
+temperatures of points 2 to 4 (`"temps": "2:40 3:52 4:53"`, point 1 at
+30 C and point 5 at 60 C left as the firmware set them), then the
+service runs `fgtwrt-fan-plat` (procd instance `plat`, object `plat` of
+the profile): every 5 s it reads the CPU (`fsoc4_thermal`) and the board
+sensor (`nct7802` temp1), and puts points 1 to 3 of both tables to one
+duty cycle, the plateau, from the curve `0:40 57:48 58:64 59:80` on the
+highest of them (40 at least, `"min"` of the object: at idle, with the
+switch running, the board sensor stays below the 52 C of point 3, so the
+chip does not reach its point 4 by itself; the chip leaves point 4 only
+3 C below it, so point 4 must stay well above the board temperature at
+the duty cycle of point 4); the CPU leads, the board sensor moving little
+under load. A curve point below the lowest plateau (UCI option `curve`)
+is raised to it, with a warning in the log. The plateau is raised at once and lowered only
+3 C below the step; it never goes above point 4. Outside an alarm,
+points 4 and 5 are not written by the daemon: if it hangs, the chip keeps
+the last plateau and still raises the fans from 53 C (80) to full speed
+at 60 C.
+The switch (`bcm5334x`, optional, only while its driver is loaded with
+its temperature monitor, `"limit": true`) does not move the plateau: it
+runs hotter than the CPU at idle and follows the airflow, not the load;
+only its limit is checked. A sensor driver loaded after the service is
+taken as soon as its hwmon device shows up.
+A sensor at its limit (board 55 C, CPU 60 C, switch 85 C), a required
+sensor that cannot be read (a negative reading counts as unreadable) or a
+fan below 1000 RPM twice in a row puts the firmware tables back on both
+channels (temperatures 30/37/45/55 C), each duty cycle raised to point 4
+of the profile at least: 80/80/128/204, never below the firmware table
+nor below the running plateau, also while the board stays cool and the
+CPU or the switch is hot. The profile comes back, at the plateau of
+point 4, once every sensor is 3 C below its limit and the fans turn; the
+chip may keep a higher output until the board cools 3 C. If the daemon
+fails (a required sensor absent or unreadable at start, a bad table or
+curve), it puts the firmware tables back before it exits; a respawn takes
+the profile kept by the first run (`/var/run/fgtwrt/plat-pwmN.start` and
+`.table`), never a firmware table found with no profile kept. On stop, the
+daemon puts points 1 to 4 and their temperatures back to the values it
+found, then the service puts the firmware tables (duty cycles and
+temperatures) back. The firmware tables of the board are part of its
+capabilities (`fan.factory`): the service puts them back on every channel
+at start, before a profile is written, so that a profile table left by a
+warm reboot (no stop, state under `/var/run` lost) is not kept, nor taken
+for the firmware one.
+On restart and reload the firmware tables are not put back in between: the
+new profile is written over the running one. The chip does not lower its
+output when its table changes, only when its temperature falls: a pass
+through the firmware tables above their 45 C point (stop then start of a
+warm board) holds the fans at point 4 until the board cools 3 C below it. UCI options `curve`, `hyst` and
+`interval` of the section `fan` replace those of the board. State:
+`/var/run/fgtwrt/plat.status`.
+
+`quiet` keeps a fixed table, `"duty": "1:24 2:24 3:32 4:48"`, for both
+channels; `"duty"` may also be an object with one list per channel
+(`{"pwm1": "...", "pwm2": "..."}`).
+
+The chip does not see the CPU nor the switch. With the `quiet` profile,
+the service runs `fgtwrt-fan-guard` (capabilities `fan.guard`): when the board sensor
+reaches 55 C, the CPU 60 C, the switch 85 C (only while its driver is
+loaded with its temperature monitor) or a fan runs below 1000 RPM on two readings in a row, the
+firmware duty cycles come back on both channels; the profile comes back
+5 C below every limit. A required sensor that cannot be read (or reads
+negative) counts as too hot. `fgtwrt.fan.profile=default` leaves the firmware tables alone.
+
 ## USB management port (60D, 90D, 100D)
 
 `fgtwrt.usb.mode`:

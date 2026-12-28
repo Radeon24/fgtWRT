@@ -37,6 +37,15 @@
  * in a transfer, with a value of 0 to 7 (channel select and enable, no
  * other register behind it): what i2c-mux-pca954x writes. Nothing else of
  * those devices nor of the devices behind them can be written.
+ * A second exception, by the device tree only: "fortinet,writable-address"
+ * names one device and "fortinet,writable-registers" the inclusive ranges
+ * of its registers (pairs of first and last register) that may be written
+ * one byte at a time, alone in a transfer: register then value, two bytes,
+ * nothing more (a longer write would reach the next registers through the
+ * automatic increment of the address). Any other write to that device or
+ * to any other device stays refused. Every accepted write is logged. The
+ * driver never writes by itself: such a write only comes from a request
+ * of a driver or of userspace.
  *
  * FortiSOC4 (FortiGate 40F, fortinet,fsoc4-i2c): same controllers. The
  * SCL widths of the FortiSOC3 are values of its board firmware for its
@@ -98,6 +107,25 @@
 #define FSOC3_I2C_MUX_MAX	4
 #define FSOC3_I2C_MUX_SEL_MAX	0x07
 
+/* fortinet,writable-registers: at most this many ranges */
+#define FSOC3_I2C_WIN_MAX	8
+
+/* What the read-only guard makes of a write message */
+enum fsoc3_i2c_wr {
+	FSOC3_I2C_WR_REFUSED,
+	FSOC3_I2C_WR_POINTER,	/* register pointer of a read */
+	FSOC3_I2C_WR_MUX,	/* control register of a listed mux */
+	FSOC3_I2C_WR_WINDOW,	/* one register of the writable window */
+};
+
+/* Writable window: one device, ranges of its registers */
+struct fsoc3_i2c_win {
+	u8 addr;		/* 0: no window */
+	unsigned int nr;
+	u8 first[FSOC3_I2C_WIN_MAX];
+	u8 last[FSOC3_I2C_WIN_MAX];
+};
+
 struct fsoc3_i2c_data {
 	bool widths_from_clock;
 };
@@ -120,29 +148,39 @@ struct fsoc3_i2c {
 	u16 wh;
 	u8 mux[FSOC3_I2C_MUX_MAX];
 	unsigned int nmux;
+	struct fsoc3_i2c_win win;
 };
 
 /*
  * Read-only guard (allow_write off) for write message <i> of a transfer:
- * only the one-byte register pointer of a read of the same device that
- * follows it, or, alone in its transfer, the one-byte control register of
- * a mux of fortinet,mux-select with a value of 0..7. Pure (harness).
+ * the one-byte register pointer of a read of the same device that follows
+ * it; alone in its transfer, the one-byte control register of a mux of
+ * fortinet,mux-select with a value of 0..7, or a register of the writable
+ * window followed by its value (two bytes). Anything else is refused.
+ * Pure (harness).
  */
-static bool fsoc3_i2c_write_ok(const struct i2c_msg *msgs, int num, int i,
-			       const u8 *mux, unsigned int nmux)
+static enum fsoc3_i2c_wr fsoc3_i2c_write_ok(const struct i2c_msg *msgs, int num,
+					    int i, const u8 *mux, unsigned int nmux,
+					    const struct fsoc3_i2c_win *win)
 {
 	unsigned int j;
 
 	if (msgs[i].len == 1 && i + 1 < num && (msgs[i + 1].flags & I2C_M_RD) &&
 	    msgs[i + 1].addr == msgs[i].addr)
-		return true;
-	if (num != 1 || i != 0 || msgs[i].len != 1 ||
-	    msgs[i].buf[0] > FSOC3_I2C_MUX_SEL_MAX)
-		return false;
-	for (j = 0; j < nmux && j < FSOC3_I2C_MUX_MAX; j++)
-		if (msgs[i].addr == mux[j])
-			return true;
-	return false;
+		return FSOC3_I2C_WR_POINTER;
+	if (num != 1 || i != 0)
+		return FSOC3_I2C_WR_REFUSED;
+	if (msgs[i].len == 1 && msgs[i].buf[0] <= FSOC3_I2C_MUX_SEL_MAX)
+		for (j = 0; j < nmux && j < FSOC3_I2C_MUX_MAX; j++)
+			if (msgs[i].addr == mux[j])
+				return FSOC3_I2C_WR_MUX;
+	if (msgs[i].len != 2 || !win->addr || msgs[i].addr != win->addr)
+		return FSOC3_I2C_WR_REFUSED;
+	for (j = 0; j < win->nr && j < FSOC3_I2C_WIN_MAX; j++)
+		if (msgs[i].buf[0] >= win->first[j] &&
+		    msgs[i].buf[0] <= win->last[j])
+			return FSOC3_I2C_WR_WINDOW;
+	return FSOC3_I2C_WR_REFUSED;
 }
 
 static void fsoc3_i2c_set8(struct fsoc3_i2c *priv, unsigned int reg, u8 clr, u8 set)
@@ -316,15 +354,31 @@ static int fsoc3_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
 
 	/*
 	 * Read-only guard: a write only as the register pointer of a read
-	 * of the same device, or as the control register of a listed mux
+	 * of the same device, as the control register of a listed mux, or
+	 * as one register of the writable window
 	 */
 	for (i = 0; i < num && !allow_write; i++) {
 		if (msgs[i].flags & I2C_M_RD)
 			continue;
-		if (!fsoc3_i2c_write_ok(msgs, num, i, priv->mux, priv->nmux)) {
-			dev_warn_ratelimited(priv->dev,
-					     "write to %#04x refused (read-only)\n",
-					     msgs[i].addr);
+		switch (fsoc3_i2c_write_ok(msgs, num, i, priv->mux, priv->nmux,
+					   &priv->win)) {
+		case FSOC3_I2C_WR_POINTER:
+		case FSOC3_I2C_WR_MUX:
+			break;
+		case FSOC3_I2C_WR_WINDOW:
+			dev_info(priv->dev, "write to %#04x: register %#04x <- %#04x\n",
+				 msgs[i].addr, msgs[i].buf[0], msgs[i].buf[1]);
+			break;
+		default:
+			if (msgs[i].addr == priv->win.addr && msgs[i].len >= 1)
+				dev_warn_ratelimited(priv->dev,
+						     "write to %#04x register %#04x (length %u) refused (outside the window)\n",
+						     msgs[i].addr, msgs[i].buf[0],
+						     msgs[i].len);
+			else
+				dev_warn_ratelimited(priv->dev,
+						     "write to %#04x refused (read-only)\n",
+						     msgs[i].addr);
 			return -EPERM;
 		}
 	}
@@ -373,6 +427,49 @@ static irqreturn_t fsoc3_i2c_stop_irq(int irq, void *dev_id)
 
 	complete(&priv->stop_done);
 	return IRQ_HANDLED;
+}
+
+/*
+ * fortinet,writable-address and fortinet,writable-registers: both or
+ * neither; one 7-bit address, 1 to FSOC3_I2C_WIN_MAX pairs of registers
+ * (first <= last <= 0xff). Anything malformed fails the probe.
+ */
+static int fsoc3_i2c_window(struct fsoc3_i2c *priv)
+{
+	u32 a, r[2 * FSOC3_I2C_WIN_MAX];
+	bool has_a = device_property_present(priv->dev, "fortinet,writable-address");
+	int n, i, ret;
+
+	n = device_property_count_u32(priv->dev, "fortinet,writable-registers");
+	if (!has_a && n == -EINVAL)
+		return 0;	/* absent */
+	if (!has_a || n <= 0 || n % 2 || n > 2 * FSOC3_I2C_WIN_MAX)
+		return dev_err_probe(priv->dev, -EINVAL,
+				     "fortinet,writable-address with 1 to %d pairs of fortinet,writable-registers\n",
+				     FSOC3_I2C_WIN_MAX);
+	ret = device_property_read_u32(priv->dev, "fortinet,writable-address", &a);
+	if (ret)
+		return ret;
+	if (a < 0x08 || a > 0x77)
+		return dev_err_probe(priv->dev, -EINVAL,
+				     "fortinet,writable-address: address %#x\n", a);
+	ret = device_property_read_u32_array(priv->dev, "fortinet,writable-registers", r, n);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i += 2)
+		if (r[i] > r[i + 1] || r[i + 1] > 0xff)
+			return dev_err_probe(priv->dev, -EINVAL,
+					     "fortinet,writable-registers: range %#x-%#x\n",
+					     r[i], r[i + 1]);
+	for (i = 0; i < n; i += 2) {
+		priv->win.first[i / 2] = r[i];
+		priv->win.last[i / 2] = r[i + 1];
+		dev_info(priv->dev, "registers %#04x-%#04x of %#04x writable, one at a time\n",
+			 r[i], r[i + 1], a);
+	}
+	priv->win.nr = n / 2;
+	priv->win.addr = a;
+	return 0;
 }
 
 /* fortinet,mux-select: addresses of the muxes whose control register may be written */
@@ -433,6 +530,10 @@ static int fsoc3_i2c_probe(struct platform_device *pdev)
 	}
 
 	ret = fsoc3_i2c_mux_select(priv);
+	if (ret)
+		return ret;
+
+	ret = fsoc3_i2c_window(priv);
 	if (ret)
 		return ret;
 
