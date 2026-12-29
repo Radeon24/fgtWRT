@@ -480,6 +480,18 @@ slot was overwritten, reinstall the official `.out` image with the Fortinet proc
   bridge switched by the NP is offloaded only while that bridge has no VLANs (no VLAN filtering); with VLANs, the
   flows through that bond stay on the CPU. When a port leaves a bond, the connections already open through it are
   not offloaded again: they go on through the CPU. On the 100F this concerns any bond of `mgmt` and `dmz`.
+- **SoC4, bond without LACP:** when you take one port down on the appliance itself (`ip link set … down`), its
+  Ethernet link stays up, so the switch keeps sending frames to it: that part of the traffic is lost until the
+  port is up again (about 16 seconds in our test on the 100F, where the port was down for 15). Use 802.3ad (LACP)
+  if you can. A link that goes down by itself (cable, switch port) is seen by the bond: 0.3 to 0.4 seconds, measured
+  with LACP only.
+- **SoC4, key renewal of an offloaded IPsec tunnel:** each renewal can lose a short burst of packets. Measured on
+  the 40F with a continuous stream of 64-byte UDP packets in the tunnel: about 190 to 830 packets per renewal.
+  The previous release does the same.
+- **DHCP client of the WAN under incoming traffic:** if traffic keeps arriving on the WAN port while the appliance
+  asks for its address (after a reboot or a link loss, for example), the DHCP client can miss the answers. Measured on the
+  100F: 1 second without traffic, 10 to 36 seconds at 50 Mbit/s, 33 to 37 seconds at 500 Mbit/s. The client
+  (`udhcpc`) is common to all models; the others were not measured. A static address is not affected.
 - **SoC4 NP:** under a very heavy load towards the appliance itself (beyond about 131 000 concurrent
   sessions), 27–33 % of the frames from the NP to the CPU are lost; forwarded and offloaded traffic is
   not affected.
