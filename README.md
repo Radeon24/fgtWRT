@@ -149,10 +149,10 @@ Notes:
 
 ## FortiGate 100F
 
-> The FortiGate 100F is the rackable sibling of the 80F: same SoC4 and NP6XLite, all 8 CPU cores,
+> The FortiGate 100F is a rack-mount appliance built on the SoC4, with 8 CPU cores, the NP6XLite and
 > 4 or 8 GB of RAM depending on the hardware generation (one image for both, tested on the 8 GB one).
-> Its front ports go through an external switch (Broadcom BCM53346) linked to the network
-> processor by a 10G connection; `mgmt` and `dmz` are wired directly to the SoC.
+> Its front ports go through an external switch (Broadcom BCM53346), wired to the network processor
+> by two 10G links, of which OpenWrt uses only one for now; `mgmt` and `dmz` are wired directly to the SoC.
 >
 > **Tested:**
 >
@@ -168,7 +168,7 @@ Notes:
 >   `mgmt` is a port of its own, not in `br-lan`, not configured.
 > - Factory MAC address on each port.
 > - Two temperature-regulated fans.
-> - Internal 10G link between the NP and the switch: checked at startup, repaired automatically when lost.
+> - Internal 10G links between the NP and the switch: checked at startup, repaired automatically when lost.
 > - STP on a bridge of switch ports (off by default).
 > - `x1` and `x2` (10G SFP+): 10G link only, 1 000 pings without loss on each port at 64 and 1 472 bytes,
 >   throughput not measured.
@@ -203,7 +203,7 @@ Notes:
 > and `x1`/`x2` accept an MTU of 1500 at most. Frames between two switch ports of one bridge are forwarded
 > by the switch itself and are not seen by nftables `bridge` rules. Do not stack two 802.1Q devices on a
 > switch port (`port1.10.20`): removing it can cut an existing `port1.20`. Beyond 128 VLAN sub-interfaces, the
-> frames of the extra ones are dropped, whatever the message in the log says. When the internal 10G link
+> frames of the extra ones are dropped, whatever the message in the log says. When an internal 10G link
 > has to be repaired, `mgmt` and `dmz` are interrupted briefly too (duration not measured).
 >
 > **Fans:** the default profile (`dyn`) is quieter than the fan curve set by the boot loader; the `default`
