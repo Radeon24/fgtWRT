@@ -1,6 +1,8 @@
-# fgtWRT
+<h1 align="center">
+  <img src="docs/fgtwrt-logo-wordmark.svg" alt="fgtWRT" height="96">
+</h1>
 
-OpenWrt for decommissioned Fortinet FortiGate appliances, with their network and crypto accelerators.
+<p align="center">OpenWrt for decommissioned Fortinet FortiGate appliances, with their network and crypto accelerators</p>
 
 > [!CAUTION]
 > **Experimental software. Use at your own risk.**
