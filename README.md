@@ -184,7 +184,7 @@ Notes:
 > **`mgmt` silent after a start, seen once, worked around:** on 1 start out of 48, with earlier builds, `mgmt`
 > showed its link up but passed no traffic in either direction until the next power cycle. What triggers it is
 > not known. Switching off one side of the Ethernet PHY by hand gives the same symptoms, so the driver now
-> checks that side each time `mgmt` or `dmz` is brought up, and switches it back on if needed (6 out of 6 in our
+> checks that side each time `mgmt` or `dmz` is brought up, and switches it back on if needed (6 out of 6 in my
 > tests). The kernel log then shows `SGMII side powered down … powered up`: if you see that line, please report
 > it. If `mgmt` still does not answer after a start, power-cycle the unit.
 >
@@ -454,7 +454,7 @@ slot was overwritten, reinstall the official `.out` image with the Fortinet proc
 - **`lf_mode` and IPsec (SoC4):** leave `lf_mode` at 0 (the default) on an appliance that terminates several IPsec
   tunnels. With `lf_mode` 1 or 2, forwarded connections entering a tunnel can be offloaded, and reading the code
   shows a case where such a connection could later be encrypted with the key of **another tunnel** and sent to its
-  peer, if the network processor misses a deletion. Never observed in our tests; a fix is planned for the next
+  peer, if the network processor misses a deletion. Never observed in my tests; a fix is planned for the next
   release.
 
 ### Limitations by device
@@ -462,10 +462,10 @@ slot was overwritten, reinstall the official `.out` image with the Fortinet proc
 - **60D / 90D:** at most 4096 connections are offloaded to the NP4Lite at a time (8192 flow entries);
   IPv6 is never offloaded (CPU only, about 350 / 290 Mbit/s).
 - **60D / 90D, switch ports under saturation:** when offloaded WAN→switch traffic saturates the single
-  1 Gbit/s NP–switch link, frames sent by the CPU to the switch ports are dropped (31–54 % in our tests,
+  1 Gbit/s NP–switch link, frames sent by the CPU to the switch ports are dropped (31–54 % in my tests,
   including ping, ARP and LACPDUs). Workaround: `echo oneway > /sys/module/fortinet_np4lite/parameters/switch_offload`.
 - **60E:** IPsec offload is outbound only (about 727 Mbit/s); inbound ESP is decrypted in software.
-  NAT66 offloads only flows with one translated address. Offloaded UDP flows showed rare freezes on our
+  NAT66 offloads only flows with one translated address. Offloaded UDP flows showed rare freezes on my
   test unit; `echo 0 > /sys/module/fortinet_np6lite/parameters/ft_udp` keeps UDP on the CPU.
 - **Crypto engines of SoC3, SoC4 (CP9XLite) and CP8 (100D) have no driver:** software crypto only.
 - **100F:** see [its section](#fortigate-100f) for the switch limits, the absence of hardware flow
@@ -484,7 +484,7 @@ slot was overwritten, reinstall the official `.out` image with the Fortinet proc
   not offloaded again: they go on through the CPU. On the 100F this concerns any bond of `mgmt` and `dmz`.
 - **SoC4, bond without LACP:** when you take one port down on the appliance itself (`ip link set … down`), its
   Ethernet link stays up, so the switch keeps sending frames to it: that part of the traffic is lost until the
-  port is up again (about 16 seconds in our test on the 100F, where the port was down for 15). Use 802.3ad (LACP)
+  port is up again (about 16 seconds in my test on the 100F, where the port was down for 15). Use 802.3ad (LACP)
   if you can. A link that goes down by itself (cable, switch port) is seen by the bond: 0.3 to 0.4 seconds, measured
   with LACP only.
 - **SoC4, key renewal of an offloaded IPsec tunnel:** each renewal can lose a short burst of packets. Measured on
