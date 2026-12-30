@@ -420,6 +420,19 @@ slot was overwritten, reinstall the official `.out` image with the Fortinet proc
   tunnel fails without a message in the log of the appliance (the peer gets `NO_PROPOSAL_CHOSEN`), no policy
   is installed, and the traffic for the remote network is sent in clear text (measured, appliance as initiator
   and as responder).
+- **With `hw_offload = packet`, a port that goes down and comes back can let the traffic of its tunnels out in
+  clear text (every model that offloads IPsec).** When the port goes down (cable unplugged, `ip link set <port>
+  down`), Linux deletes the offloaded security associations and the offloaded policies, and does not tell
+  strongSwan, which still lists the tunnel as up. Once the port is back, traffic for the remote network can leave
+  in clear text until the tunnel is set up again. I measured it on the 100F with manually keyed associations (about
+  1.3 seconds, 20,569 packets); I did not measure how long it lasts with strongSwan. The kernel code is the same on
+  the other models.
+
+  **What to do:** leave `hw_offload` unset (software, the default) on your tunnels. Software IPsec policies are not
+  deleted when a port goes down. The drop child above may also cover this case, but I did not test it.
+
+  I have a fix that keeps the policies, so that the traffic is held instead of being sent in clear text. It is
+  **not in the current release**; I plan it for the next one.
 - **Address translation and IPsec (standard Linux/firewall4 behaviour, not specific to a model or to
   offload; measured on the 40F):** with a masquerade on the `wan` zone and a tunnel covering the LAN, traffic from the LAN to
   the remote network is translated and **leaves in clear text** — for new connections too — unless a
