@@ -433,6 +433,14 @@ slot was overwritten, reinstall the official `.out` image with the Fortinet proc
 
   I have a fix that keeps the policies, so that the traffic is held instead of being sent in clear text. It is
   **not in the current release**; I plan it for the next one.
+- **With `hw_offload = packet`, inbound packets are not protected against replay (SoC4: 40F family, 80F, 100F).**
+  The network processor accepts an ESP packet it has already received, and `replay_window` has no effect. Someone
+  who can capture the tunnel traffic can send the same packets again; they cannot read or change them. I measured
+  it on the 100F with AES-128-CBC and SHA-1; the driver code is the same on the other models. Forged packets were
+  rejected in the same test.
+
+  **What to do:** leave `hw_offload` unset (software, the default). Software IPsec rejected the replayed packets in
+  the same test. I am working on a fix for the next release.
 - **Address translation and IPsec (standard Linux/firewall4 behaviour, not specific to a model or to
   offload; measured on the 40F):** with a masquerade on the `wan` zone and a tunnel covering the LAN, traffic from the LAN to
   the remote network is translated and **leaves in clear text** — for new connections too — unless a
